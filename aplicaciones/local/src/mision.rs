@@ -41,17 +41,17 @@ impl EstadoMision {
 
     /// Índice del primario (más masivo) e índice del “vehículo” (selección o no-primario).
     pub fn indices(cuerpos: &[Cuerpo], seleccionado: Option<usize>) -> Option<(usize, usize)> {
-        if cuerpos.len() < 2 {
+        let activos: Vec<usize> =
+            (0..cuerpos.len()).filter(|&i| !cuerpos[i].es_escombro()).collect();
+        if activos.len() < 2 {
             return None;
         }
-        let primario = cuerpos
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.masa.partial_cmp(&b.1.masa).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i)?;
+        let primario = *activos.iter().max_by(|&&a, &&b| {
+            cuerpos[a].masa.partial_cmp(&cuerpos[b].masa).unwrap_or(std::cmp::Ordering::Equal)
+        })?;
         let veh = seleccionado
-            .filter(|&i| i != primario)
-            .or_else(|| (0..cuerpos.len()).find(|&i| i != primario))?;
+            .filter(|&i| i != primario && i < cuerpos.len() && !cuerpos[i].es_escombro())
+            .or_else(|| activos.into_iter().find(|&i| i != primario))?;
         Some((primario, veh))
     }
 

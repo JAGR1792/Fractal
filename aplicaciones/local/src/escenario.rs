@@ -221,13 +221,35 @@ pub fn geometria_sistema(cuerpos: &[Cuerpo]) -> (Vec3, f64) {
 ///
 /// Devuelve `(centro_local, span, indices_escapados)`.
 ///
-/// Si el sistema se disuelve por completo (todos lejos / hiperveloces), el span
-/// se acota al tamaño típico del núcleo previo vía `span_ref` del llamador.
+/// Un cuerpo se considera escapado solo si está gravitacionalmente no ligado
+/// (`energia_especifica > 0`) y alejándose (`v_rad > 0`) más allá de la
+/// envolvente del núcleo (o a velocidad hiperveloz), evitando falsos positivos
+/// en sistemas jerárquicos como el Sistema Solar (Júpiter–Neptuno).
 pub fn geometria_robusta(cuerpos: &[Cuerpo]) -> (Vec3, f64, Vec<usize>) {
     if cuerpos.is_empty() {
         return (Vec3::cero(), 1.0, Vec::new());
     }
     let cm = baricentro(cuerpos);
+    let m_total: f64 = cuerpos.iter().map(|c| c.masa).sum();
+    let v_cm = if m_total > 0.0 {
+        let mut vx = 0.0;
+        let mut vy = 0.0;
+        let mut vz = 0.0;
+        for c in cuerpos {
+            vx += c.masa * c.velocidad.x;
+            vy += c.masa * c.velocidad.y;
+            vz += c.masa * c.velocidad.z;
+        }
+        Vec3::new(vx / m_total, vy / m_total, vz / m_total)
+    } else {
+        Vec3::cero()
+    };
+    let primario = cuerpos
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.masa.partial_cmp(&b.1.masa).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i);
+
     let mut radios: Vec<(usize, f64)> = cuerpos
         .iter()
         .enumerate()
@@ -240,14 +262,20 @@ pub fn geometria_robusta(cuerpos: &[Cuerpo]) -> (Vec3, f64, Vec<usize>) {
         .collect();
     radios.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let med = radios[radios.len() / 2].1.max(1.0);
-    // Más agresivo: 3× mediana o detección por velocidad de escape local.
-    let umbral = (med * 3.0).max(med + 1.0);
+    let umbral = (med * 3.5).max(med + 1.0);
     let mut escapados = Vec::new();
     let mut nucleos = Vec::new();
     for &(i, r) in &radios {
-        let v = cuerpos[i].velocidad.norma();
-        let hipervelo = v > 1.0e5; // ~100 km/s en unidades SI de nuestros escenarios
-        if (r > umbral || hipervelo) && cuerpos.len() >= 2 {
+        let c = &cuerpos[i];
+        let r_vec = c.posicion.restar(&cm);
+        let v_rel = c.velocidad.restar(&v_cm);
+        let v2 = v_rel.punto(&v_rel);
+        let m_resto = (m_total - c.masa).max(0.0);
+        let eps = 0.5 * v2 - G * m_resto / r.max(1.0);
+        let v_rad = r_vec.punto(&v_rel) / r.max(1.0);
+        let hipervelo = v_rel.norma() > 1.0e5;
+        let no_ligado = eps > 0.0 && v_rad > 0.0;
+        if cuerpos.len() >= 2 && Some(i) != primario && no_ligado && (r > umbral || hipervelo) {
             escapados.push(i);
         } else {
             nucleos.push(i);
@@ -555,5 +583,21 @@ mod tests {
     fn catalogo_ignora_ficheros_trayectoria() {
         let metas = listar_escenarios();
         assert!(metas.iter().all(|m| !m.id.contains("trayectoria")));
+    }
+
+    #[test]
+    fn sistema_solar_no_marca_planetas_como_escapados() {
+        let dir = directorio_escenarios();
+        let ruta = dir.join("sistema_solar.json");
+        if !ruta.is_file() {
+            return;
+        }
+        let esc = cargar_json(&ruta).expect("sistema_solar");
+        let (_centro, span, escapados) = geometria_robusta(&esc.cuerpos);
+        assert!(
+            escapados.is_empty(),
+            "ningún planeta ligado del Sistema Solar debe marcarse escapado: {escapados:?}"
+        );
+        assert!(span > 4.0e12, "el span debe cubrir hasta Neptuno (obtenido {span})");
     }
 }

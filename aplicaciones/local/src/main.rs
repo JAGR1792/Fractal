@@ -1,27 +1,43 @@
 //! Fractal Local — escritorio egui/eframe con física in-process.
 //!
 //! Sin Axum, sin Vue, sin WASM: `fractal-fisica` corre en el mismo proceso.
-//! Modos 2D (defecto) y 3D, malla que sigue al sistema, sandbox de masas/velocidades.
+//! Vistas 2D (restaurada), 3D (esferas rotatorias + pozo Φ) y Dividida, con
+//! cámara libre 3D de zoom infinito, datos planetarios reales y estelas continuas.
 
+mod camara;
 mod escenario;
+mod estelas;
 mod fondo;
 mod mision;
+mod planetas;
 mod texturas;
+mod vista;
 
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use fractal_fisica::prelude::*;
-
+use camara::{Camara2D, Camara3D, PresetCamara};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense};
 use escenario::{
     EscenarioCargado, EscenarioMeta, TrayectoriaPeriodica, geometria_robusta, geometria_sistema,
     muestrear_trayectoria,
 };
+use estelas::RegistroEstelas;
+use fractal_fisica::prelude::*;
 use mision::EstadoMision;
-use texturas::{CatalogoTexturas, color_planeta};
+use planetas::{
+    datos_planeta, periodo_orbital_logaritmico, propiedades_cuerpo, radio_pantalla_planeta,
+    rango_radios_reales,
+};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use texturas::CatalogoTexturas;
+use vista::{ContextoRender, DestinoEntrada, LayoutVistas, ModoVista};
+
+/// Presupuesto temporal máximo por fotograma para los subpasos de física en vivo.
+const PRESUPUESTO_FISICA_FRAME: Duration = Duration::from_millis(8);
 
 fn main() -> eframe::Result {
     let opciones = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 780.0])
+            .with_inner_size([1320.0, 820.0])
             .with_title("Fractal Local"),
         ..Default::default()
     };
@@ -32,104 +48,41 @@ fn main() -> eframe::Result {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModoVista {
-    DosD,
-    TresD,
-}
-
-/// Presets de cámara inspirados en el notebook de órbitas periódicas (cenital / oblicua / perfil).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PresetCamara {
-    Cenital,
-    Oblicua,
-    Perfil,
-}
-
-impl PresetCamara {
-    fn etiqueta(self) -> &'static str {
-        match self {
-            Self::Cenital => "Cenital",
-            Self::Oblicua => "Oblicua",
-            Self::Perfil => "Perfil",
-        }
-    }
-
-    fn angulos(self) -> (f32, f32) {
-        match self {
-            // Quasi top-down: se ve la figura plana completa (como el plot 2D del Observable).
-            Self::Cenital => (0.15, 1.32),
-            // Vista de presentación: algo de profundidad sin perder la figura.
-            Self::Oblicua => (0.55, 0.55),
-            // Desde el borde del plano orbital.
-            Self::Perfil => (1.55, 0.12),
-        }
-    }
-}
-
-/// Punto de estela en el marco del baricentro (evita espirales por deriva del CM).
-#[derive(Debug, Clone, Copy)]
-struct PuntoEstela {
-    x: f32,
-    y: f32,
-    z: f32,
-}
-
 struct AppFractal {
     catalogo: Vec<EscenarioMeta>,
     escenario_id: String,
     escenario_nombre: String,
     cuerpos: Vec<Cuerpo>,
-    estelas: Vec<Vec<PuntoEstela>>,
+    estelas: RegistroEstelas,
     tiempo: f64,
+    reloj_rotacion: f64,
     pausado: bool,
     velocidad: f32,
     mostrar_malla: bool,
     dt: f64,
-    /// Escala de referencia del escenario (inicial).
     escala: f64,
-    zoom: f32,
-    pan: Vec2,
     modo: ModoVista,
-    /// Ángulos de cámara 3D (radianes).
-    yaw: f32,
-    pitch: f32,
-    /// Índice del cuerpo seleccionado en el sandbox (`None` = ninguno).
+    camara_3d: Camara3D,
+    camara_2d: Camara2D,
     seleccionado: Option<usize>,
     texturas: CatalogoTexturas,
-    /// Suavizado de la semiextensión de la malla (evita saltos).
     span_suave: f64,
-    /// Nombres de cuerpos eyectados (cámara sigue al núcleo).
     escapados: Vec<String>,
-    /// Si true, el zoom sigue automáticamente al sistema (recomendado en caos).
     auto_camara: bool,
-    /// Estelas largas + fade (figuras del catálogo periódico).
     modo_presentacion: bool,
-    preset_camara: PresetCamara,
-    /// Órbita lenta de cámara en 3D (solo presentación).
-    orbitar_camara: bool,
-    /// Coreografía precomputada (un período en bucle). `None` → Verlet en vivo.
     trayectoria: Option<TrayectoriaPeriodica>,
-    /// Fase ∈ [0, 1) sobre el período cuando hay trayectoria.
     fase_orbita: f64,
-    /// Si true y hay trayectoria, usa Verlet en vez del bucle (casi siempre diverge).
     fisica_real: bool,
-    /// Tope de encuadre (= escala inicial × factor) para no “congelar” al alejarse.
     span_tope: f64,
-    /// Se activó pausa automática por eyección / disolución.
     pausa_por_eyeccion: bool,
-    /// Panel de misión (burns, fuerzas, ground track).
     mision: EstadoMision,
-    /// Distancia de cámara 3D (órbita); menor = más cerca.
-    distancia_camara: f32,
-    /// Seguir al cuerpo seleccionado con la cámara.
-    seguir_seleccion: bool,
+    ultimo_error: Option<String>,
+    arrastre_activo: Option<DestinoEntrada>,
 }
 
 impl AppFractal {
     fn nueva(_cc: &eframe::CreationContext<'_>) -> Self {
         let catalogo = escenario::listar_escenarios();
-        // AppEscritorio: arranca en Sistema Solar para ver texturas reales de inmediato.
         let preferido = catalogo
             .iter()
             .find(|m| m.id == "sistema_solar")
@@ -139,79 +92,57 @@ impl AppFractal {
             .map(|m| m.id.clone())
             .unwrap_or_else(|| "sistema_solar".into());
 
-        let cargado = escenario::cargar_por_id(&preferido, &catalogo)
-            .unwrap_or_else(|_| escenario::tres_cuerpos_figure8());
+        let (cargado, err) = match escenario::cargar_por_id(&preferido, &catalogo) {
+            Ok(e) => (e, None),
+            Err(msg) => (escenario::tres_cuerpos_figure8(), Some(msg)),
+        };
 
-        Self::desde_escenario(catalogo, cargado)
+        let mut app = Self::desde_escenario(catalogo, cargado);
+        app.ultimo_error = err;
+        app
     }
 
     fn desde_escenario(catalogo: Vec<EscenarioMeta>, esc: EscenarioCargado) -> Self {
-        let n = esc.cuerpos.len();
         let (_, span) = geometria_sistema(&esc.cuerpos);
         let periodica = esc.id.starts_with("orbit_") || esc.id == "tres_cuerpos";
-        let (yaw, pitch) = PresetCamara::Oblicua.angulos();
-        Self {
+        let span_ini = span.max(esc.escala).max(1.0);
+        let alcance_ini = (span_ini * 1.4).max(1.0);
+        let mut app = Self {
             catalogo,
             escenario_id: esc.id,
             escenario_nombre: esc.nombre,
             cuerpos: esc.cuerpos,
-            estelas: vec![Vec::new(); n],
+            estelas: RegistroEstelas::nuevo(),
             tiempo: 0.0,
+            reloj_rotacion: 0.0,
             pausado: false,
             velocidad: 1.0,
             mostrar_malla: !periodica,
             dt: esc.dt,
             escala: esc.escala,
-            zoom: 1.0,
-            pan: Vec2::ZERO,
-            modo: ModoVista::TresD,
-            yaw,
-            pitch,
+            modo: ModoVista::Dividida,
+            camara_3d: Camara3D::nueva(alcance_ini),
+            camara_2d: Camara2D::default(),
             seleccionado: None,
             texturas: CatalogoTexturas::nuevo(),
-            span_suave: span.max(esc.escala),
+            span_suave: span_ini,
             escapados: Vec::new(),
             auto_camara: true,
             modo_presentacion: periodica,
-            preset_camara: PresetCamara::Oblicua,
-            orbitar_camara: false,
             trayectoria: esc.trayectoria,
             fase_orbita: 0.0,
             fisica_real: false,
-            span_tope: span.max(esc.escala) * 10.0,
+            span_tope: span_ini * 10.0,
             pausa_por_eyeccion: false,
             mision: EstadoMision::default(),
-            distancia_camara: 2.8,
-            seguir_seleccion: false,
-        }
+            ultimo_error: None,
+            arrastre_activo: None,
+        };
+        app.configurar_tras_carga(periodica);
+        app
     }
 
-    fn aplicar_escenario(&mut self, esc: EscenarioCargado) {
-        let (_, span) = geometria_sistema(&esc.cuerpos);
-        let periodica = esc.id.starts_with("orbit_") || esc.id == "tres_cuerpos";
-        self.escenario_id = esc.id;
-        self.escenario_nombre = esc.nombre;
-        self.cuerpos = esc.cuerpos;
-        self.estelas = vec![Vec::new(); self.cuerpos.len()];
-        self.tiempo = 0.0;
-        self.dt = esc.dt;
-        self.escala = esc.escala;
-        self.zoom = 1.0;
-        self.pan = Vec2::ZERO;
-        self.distancia_camara = 2.8;
-        self.seguir_seleccion = false;
-        self.seleccionado = None;
-        self.span_suave = span.max(esc.escala);
-        self.span_tope = self.span_suave * 10.0;
-        self.escapados.clear();
-        self.auto_camara = true;
-        self.modo_presentacion = periodica;
-        self.trayectoria = esc.trayectoria;
-        self.fase_orbita = 0.0;
-        self.fisica_real = false;
-        self.pausa_por_eyeccion = false;
-        self.mision = EstadoMision::default();
-        // LEO / formación: track + J₂. Sistema solar: pozo visible.
+    fn configurar_tras_carga(&mut self, periodica: bool) {
         self.mision.mostrar_ground_track = false;
         if matches!(
             self.escenario_id.as_str(),
@@ -234,114 +165,139 @@ impl AppFractal {
         if periodica {
             self.mostrar_malla = false;
         }
-        self.aplicar_preset_camara(self.preset_camara);
-        // Coloca cuerpos en fase 0 de la coreografía si existe.
         if let Some(tray) = self.trayectoria.clone() {
             muestrear_trayectoria(&tray, 0.0, &mut self.cuerpos);
             if self.modo_presentacion {
-                self.precargar_estela_desde_trayectoria(&tray);
+                self.estelas.precargar_desde_trayectoria(&self.cuerpos, &tray);
             }
         }
     }
 
-    /// Dibuja de golpe la figura completa del período (listo para proyectar en clase).
-    fn precargar_estela_desde_trayectoria(&mut self, tray: &TrayectoriaPeriodica) {
-        let n = self.cuerpos.len().min(3);
-        self.estelas = vec![Vec::new(); self.cuerpos.len()];
-        if tray.muestras.is_empty() || n == 0 {
-            return;
-        }
-        // Centroide medio de la coreografía (marco de estela).
-        let mut cx = 0.0_f64;
-        let mut cy = 0.0_f64;
-        for m in &tray.muestras {
-            for (x, y) in m.xy.iter().take(n) {
-                cx += *x;
-                cy += *y;
-            }
-        }
-        let denom = (tray.muestras.len() * n) as f64;
-        cx /= denom;
-        cy /= denom;
-        for m in &tray.muestras {
-            for (i, (x, y)) in m.xy.iter().take(n).enumerate() {
-                self.estelas[i].push(PuntoEstela {
-                    x: (*x - cx) as f32,
-                    y: (*y - cy) as f32,
-                    z: 0.0,
-                });
-            }
-        }
-    }
-
-    fn aplicar_preset_camara(&mut self, preset: PresetCamara) {
-        self.preset_camara = preset;
-        let (yaw, pitch) = preset.angulos();
-        self.yaw = yaw;
-        self.pitch = pitch;
-        if preset == PresetCamara::Cenital && self.modo == ModoVista::TresD {
-            // Cenital en 3D; en 2D ya es vista plana.
-        }
+    fn aplicar_escenario(&mut self, esc: EscenarioCargado) {
+        let (_, span) = geometria_sistema(&esc.cuerpos);
+        let periodica = esc.id.starts_with("orbit_") || esc.id == "tres_cuerpos";
+        let span_ini = span.max(esc.escala).max(1.0);
+        self.escenario_id = esc.id;
+        self.escenario_nombre = esc.nombre;
+        self.cuerpos = esc.cuerpos;
+        self.estelas.limpiar();
+        self.tiempo = 0.0;
+        self.reloj_rotacion = 0.0;
+        self.dt = esc.dt;
+        self.escala = esc.escala;
+        self.seleccionado = None;
+        self.span_suave = span_ini;
+        self.span_tope = span_ini * 10.0;
+        self.escapados.clear();
+        self.auto_camara = true;
+        self.modo_presentacion = periodica;
+        self.trayectoria = esc.trayectoria;
+        self.fase_orbita = 0.0;
+        self.fisica_real = false;
+        self.pausa_por_eyeccion = false;
+        self.mision = EstadoMision::default();
+        self.ultimo_error = None;
+        self.arrastre_activo = None;
+        self.texturas.limpiar_esferas();
+        self.camara_3d.reset((span_ini * 1.4).max(1.0));
+        self.camara_2d.reset();
+        self.configurar_tras_carga(periodica);
     }
 
     fn reiniciar(&mut self) {
         match escenario::cargar_por_id(&self.escenario_id, &self.catalogo) {
             Ok(esc) => self.aplicar_escenario(esc),
-            Err(err) => eprintln!("reinicio falló: {err}"),
+            Err(err) => {
+                let msg = format!("No se pudo reiniciar '{}': {err}", self.escenario_id);
+                eprintln!("{msg}");
+                self.ultimo_error = Some(msg);
+            }
         }
     }
 
     fn cargar_id(&mut self, id: &str) {
         match escenario::cargar_por_id(id, &self.catalogo) {
             Ok(esc) => self.aplicar_escenario(esc),
-            Err(err) => eprintln!("carga falló: {err}"),
+            Err(err) => {
+                let msg = format!("No se pudo cargar escenario '{id}': {err}");
+                eprintln!("{msg}");
+                self.ultimo_error = Some(msg);
+            }
         }
     }
 
     fn avanzar(&mut self, pasos: usize) {
-        let usa_coreografia = self.trayectoria.is_some() && !self.fisica_real;
-        if usa_coreografia {
-            let tray = self.trayectoria.as_ref().unwrap();
+        if !self.dt.is_finite() || self.dt <= 0.0 || pasos == 0 {
+            return;
+        }
+        if self.cuerpos.is_empty() {
+            self.tiempo += (pasos as f64) * self.dt;
+            return;
+        }
+        let max_estela = if self.modo_presentacion { 4200 } else { 2400 };
+        let alcance_ref = self.alcance_sistema();
+        if !self.fisica_real
+            && let Some(tray) = self.trayectoria.clone()
+        {
             let periodo = tray.periodo_si.max(1.0);
-            // Avance de fase proporcional a velocidad de reproducción.
             let df = (pasos as f64) * self.dt / periodo;
             self.fase_orbita = (self.fase_orbita + df).rem_euclid(1.0);
             self.tiempo += (pasos as f64) * self.dt;
             let fase = self.fase_orbita;
-            let tray = tray.clone();
             muestrear_trayectoria(&tray, fase, &mut self.cuerpos);
+            let (cm, _, esc_idx) = geometria_robusta(&self.cuerpos);
+            let esc_set: HashSet<usize> = esc_idx.into_iter().collect();
+            self.estelas.registrar_paso(&self.cuerpos, cm, &esc_set, max_estela, alcance_ref);
         } else {
-            // dt adaptativo: si alguien ya va muy rápido, no “teletransportar”.
             let vmax = self.cuerpos.iter().map(|c| c.velocidad.norma()).fold(0.0_f64, f64::max);
             let dt = if vmax > 5.0e4 { self.dt * (5.0e4 / vmax).clamp(0.02, 1.0) } else { self.dt };
+            if !dt.is_finite() || dt <= 0.0 {
+                return;
+            }
             let modelo = self.mision.modelo;
             let integrador = self.mision.integrador;
-            for _ in 0..pasos {
+            let cada_muestra = (pasos / 4).max(1);
+            let inicio = Instant::now();
+            const MAX_COLISIONES_POR_PASO: usize = 32;
+            for step in 0..pasos {
+                if step > 0 && inicio.elapsed() >= PRESUPUESTO_FISICA_FRAME {
+                    break;
+                }
+                if self.cuerpos.is_empty() {
+                    self.tiempo += dt;
+                    continue;
+                }
                 paso(&mut self.cuerpos, dt, &modelo, integrador);
-                // Colisiones físicas → escombros ardientes (no eyección mágica).
-                while resolver_colisiones(&mut self.cuerpos) > 0 {
+                let mut resueltas = 0usize;
+                while resueltas < MAX_COLISIONES_POR_PASO
+                    && resolver_colisiones(&mut self.cuerpos) > 0
+                {
                     self.seleccionado = None;
+                    self.camara_3d.seguir_seleccion = false;
+                    resueltas += 1;
                 }
                 enfriar_y_purgar(&mut self.cuerpos, dt);
                 self.tiempo += dt;
+                if step % cada_muestra == 0 || step + 1 == pasos {
+                    let (cm, _, esc_idx) = geometria_robusta(&self.cuerpos);
+                    let esc_set: HashSet<usize> = esc_idx.into_iter().collect();
+                    self.estelas.registrar_paso(
+                        &self.cuerpos,
+                        cm,
+                        &esc_set,
+                        max_estela,
+                        alcance_ref,
+                    );
+                }
             }
-            self.sincronizar_estelas();
         }
-        self.registrar_estela();
-        self.mision.registrar_track(&self.cuerpos, self.seleccionado, self.tiempo);
-        self.actualizar_span_suave();
-    }
-
-    fn sincronizar_estelas(&mut self) {
-        while self.estelas.len() < self.cuerpos.len() {
-            self.estelas.push(Vec::new());
-        }
-        self.estelas.truncate(self.cuerpos.len());
         if let Some(i) = self.seleccionado
             && i >= self.cuerpos.len()
         {
             self.seleccionado = None;
         }
+        self.mision.registrar_track(&self.cuerpos, self.seleccionado, self.tiempo);
+        self.actualizar_span_suave();
     }
 
     fn actualizar_span_suave(&mut self) {
@@ -351,7 +307,6 @@ impl AppFractal {
             .filter_map(|&i| self.cuerpos.get(i).map(|c| c.nombre.clone()))
             .collect();
         let objetivo = span.max(self.escala * 0.05).min(self.span_tope);
-        // EMA: reacciona a expansión del núcleo (no a eyecciones lejanas).
         let alfa = if objetivo > self.span_suave * 1.02 {
             0.22
         } else if objetivo < self.span_suave * 0.85 {
@@ -361,7 +316,6 @@ impl AppFractal {
         };
         self.span_suave = (self.span_suave * (1.0 - alfa) + objetivo * alfa).min(self.span_tope);
 
-        // Si la física real disolvió el sistema, pausar: el “congelado” engaña.
         if self.fisica_real && !self.escapados.is_empty() && !self.pausa_por_eyeccion {
             let vmax = self.cuerpos.iter().map(|c| c.velocidad.norma()).fold(0.0_f64, f64::max);
             let disuelto = self.escapados.len() + 1 >= self.cuerpos.len() || vmax > 2.0e5;
@@ -372,90 +326,48 @@ impl AppFractal {
         }
     }
 
-    fn registrar_estela(&mut self) {
-        let max = if self.modo_presentacion { 4200 } else { 1400 };
-        let cm = self.centro_vista();
-        let escapados: std::collections::HashSet<usize> =
-            geometria_robusta(&self.cuerpos).2.into_iter().collect();
-        for (i, c) in self.cuerpos.iter().enumerate() {
-            if escapados.contains(&i) || c.es_escombro() {
-                continue; // no contaminar la figura con eyecciones / escombros
-            }
-            let p = PuntoEstela {
-                x: (c.posicion.x - cm.x) as f32,
-                y: (c.posicion.y - cm.y) as f32,
-                z: (c.posicion.z - cm.z) as f32,
-            };
-            self.estelas[i].push(p);
-            if self.estelas[i].len() > max {
-                let sobra = self.estelas[i].len() - max;
-                self.estelas[i].drain(0..sobra);
-            }
-        }
-    }
-
-    /// Centro de cámara: selección, o núcleo ligado (ignora eyecciones).
-    fn centro_vista(&self) -> Vec3 {
-        if self.seguir_seleccion
-            && let Some(i) = self.seleccionado
-            && let Some(c) = self.cuerpos.get(i)
-            && !c.es_escombro()
-        {
-            return c.posicion;
-        }
-        geometria_robusta(&self.cuerpos).0
+    fn alcance_sistema(&self) -> f64 {
+        (self.span_suave * 1.4).max(1.0)
     }
 
     fn reset_camara(&mut self) {
-        self.zoom = 1.0;
-        self.pan = Vec2::ZERO;
-        self.distancia_camara = 2.8;
-        self.seguir_seleccion = false;
-        self.aplicar_preset_camara(self.preset_camara);
+        let alcance = self.alcance_sistema();
+        self.camara_3d.reset(alcance);
+        self.camara_2d.reset();
+        self.auto_camara = true;
     }
 
-    /// Encuadra el sistema (o la selección) con un zoom cómodo.
     fn encuadrar(&mut self) {
-        self.pan = Vec2::ZERO;
+        let alcance = self.alcance_sistema();
         if let Some(i) = self.seleccionado.filter(|&i| i < self.cuerpos.len()) {
-            self.seguir_seleccion = true;
-            let r = self.radio_visual_mundo(i).max(1.0);
-            let full = self.alcance_sistema();
-            // Que el planeta ocupe ~1/5 del campo visual.
-            self.zoom = (full / (r * 5.0)).clamp(2.0, 200_000.0) as f32;
-            self.distancia_camara = 1.35;
+            let c = &self.cuerpos[i];
+            let props = propiedades_cuerpo(&c.id, c.radio);
+            self.camara_3d.seguir_seleccion = true;
+            self.camara_3d.desplazamiento_libre = Vec3::cero();
+            self.camara_3d.distancia = (props.radio_real_m * 18.0).clamp(1.0e5, alcance * 0.15);
+            if self.modo == ModoVista::Solo2D {
+                self.camara_2d.desplazamiento = [0.0, 0.0];
+                self.camara_2d.zoom =
+                    (alcance / (props.radio_real_m * 25.0).max(1.0)).clamp(2.0, 1.0e8);
+            }
             self.auto_camara = false;
         } else {
-            self.seguir_seleccion = false;
-            self.zoom = 1.0;
-            self.distancia_camara = 2.8;
-        }
-        if self.modo == ModoVista::TresD && self.preset_camara == PresetCamara::Cenital {
-            self.aplicar_preset_camara(PresetCamara::Oblicua);
+            self.reset_camara();
         }
     }
 
-    /// Semiextensión del sistema completo (encuadre zoom=1).
-    fn alcance_sistema(&self) -> f64 {
-        (self.span_suave * 1.7).max(1.0)
-    }
-
-    /// Semiextensión **visible** en metros. El zoom acerca de verdad:
-    /// zoom 1 ≈ sistema entero; zoom 10⁴ ≈ escala planetaria en Sistema Solar.
-    fn alcance_vista(&self) -> f64 {
-        let full = self.alcance_sistema();
-        (full / (self.zoom as f64).max(0.01)).clamp(full * 1e-7, full * 80.0)
-    }
-
-    /// Rejilla/pozo: cubre lo que se ve (no todo el sistema), para que al
-    /// acercarte las celdas sigan siendo grandes en pantalla.
-    fn alcance_rejilla(&self) -> f64 {
-        (self.alcance_vista() * 1.2).max(1.0)
-    }
-
-    /// Compat: proyección usa la vista actual.
-    fn alcance_malla(&self) -> f64 {
-        self.alcance_vista()
+    fn ir_a_superficie(&mut self) {
+        if let Some(i) = self.seleccionado.filter(|&i| i < self.cuerpos.len()) {
+            let c = &self.cuerpos[i];
+            let props = propiedades_cuerpo(&c.id, c.radio);
+            self.camara_3d.seguir_seleccion = true;
+            self.camara_3d.acercar_a_superficie(props.radio_real_m);
+            self.auto_camara = false;
+            if self.modo == ModoVista::Solo2D {
+                self.modo = ModoVista::Dividida;
+                self.camara_2d.reset();
+            }
+        }
     }
 
     fn escenario_siguiente(&mut self, delta: isize) {
@@ -468,25 +380,142 @@ impl AppFractal {
         let id = self.catalogo[nuevo].id.clone();
         self.cargar_id(&id);
     }
+
+    fn actualizar_ancla_camara(&mut self) {
+        self.camara_3d.objetivo_base = vista::centro_seguimiento(
+            &self.cuerpos,
+            self.camara_3d.seguir_seleccion,
+            self.seleccionado,
+        );
+        if self.auto_camara && !self.camara_3d.seguir_seleccion {
+            self.camara_3d.desplazamiento_libre = self.camara_3d.desplazamiento_libre.escalar(0.92);
+            self.camara_2d.desplazamiento[0] *= 0.92;
+            self.camara_2d.desplazamiento[1] *= 0.92;
+        }
+    }
+
+    fn pick_cuerpo_3d(&self, screen: Pos2, rect: Rect) -> Option<usize> {
+        let alcance = self.alcance_sistema();
+        let rango = rango_radios_reales(self.cuerpos.iter().map(|c| (c.id.clone(), c.radio)));
+        let min_lado = rect.width().min(rect.height());
+        let grande = self.cuerpos.len() >= 6;
+        let zoom = self.camara_3d.zoom_efectivo();
+
+        let mut mejor = None;
+        let mut mejor_d = f32::INFINITY;
+        for (i, c) in self.cuerpos.iter().enumerate() {
+            if c.es_escombro() {
+                continue;
+            }
+            let Some((p, _)) = self.camara_3d.proyectar_punto(c.posicion, rect, alcance) else {
+                continue;
+            };
+            let props = propiedades_cuerpo(&c.id, c.radio);
+            let r_px = radio_pantalla_planeta(props.radio_real_m, rango, zoom, min_lado, grande);
+            let d = (p - screen).length();
+            let hit = (r_px + 14.0).max(22.0);
+            if d < hit && d < mejor_d {
+                mejor_d = d;
+                mejor = Some(i);
+            }
+        }
+        mejor
+    }
+
+    fn pick_cuerpo_2d(&self, screen: Pos2, rect: Rect, es_recuadro: bool) -> Option<usize> {
+        let alcance = self.alcance_sistema();
+        let vista = if es_recuadro {
+            geometria_robusta(&self.cuerpos).0
+        } else {
+            vista::centro_seguimiento(
+                &self.cuerpos,
+                self.camara_3d.seguir_seleccion,
+                self.seleccionado,
+            )
+        };
+        let rango = rango_radios_reales(self.cuerpos.iter().map(|c| (c.id.clone(), c.radio)));
+        let min_lado = rect.width().min(rect.height());
+        let grande = self.cuerpos.len() >= 6;
+
+        let mut mejor = None;
+        let mut mejor_d = f32::INFINITY;
+        for (i, c) in self.cuerpos.iter().enumerate() {
+            if c.es_escombro() {
+                continue;
+            }
+            let p = self.camara_2d.proyectar(c.posicion.restar(&vista), alcance, rect);
+            let props = propiedades_cuerpo(&c.id, c.radio);
+            let r_px = radio_pantalla_planeta(
+                props.radio_real_m,
+                rango,
+                self.camara_2d.zoom,
+                min_lado,
+                grande,
+            );
+            let d = (p - screen).length();
+            let hit = (r_px + 12.0).max(20.0);
+            if d < hit && d < mejor_d {
+                mejor_d = d;
+                mejor = Some(i);
+            }
+        }
+        mejor
+    }
 }
 
 impl eframe::App for AppFractal {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dt_pared = ctx.input(|i| (i.stable_dt as f64).clamp(0.001, 0.05));
         if !self.pausado {
-            // Si hay eyección hiperveloz, menos subpasos para no “teletransportar” el núcleo.
             let vmax = self.cuerpos.iter().map(|c| c.velocidad.norma()).fold(0.0_f64, f64::max);
             let tope = if vmax > 5.0e4 { 12 } else { 64 };
             let subpasos = ((8.0 * self.velocidad).round() as usize).clamp(1, tope);
             self.avanzar(subpasos);
-            if self.orbitar_camara && self.modo == ModoVista::TresD {
-                self.yaw += 0.004 * self.velocidad.clamp(0.2, 2.0);
+            self.reloj_rotacion += dt_pared * (self.velocidad as f64);
+            if self.camara_3d.orbitar_auto && self.modo != ModoVista::Solo2D {
+                self.camara_3d.orbitar(0.004 * (self.velocidad as f64).clamp(0.2, 2.0), 0.0);
             }
             ctx.request_repaint();
-        } else if self.orbitar_camara && self.modo == ModoVista::TresD {
-            self.yaw += 0.003;
+        } else if self.camara_3d.orbitar_auto && self.modo != ModoVista::Solo2D {
+            self.camara_3d.orbitar(0.003, 0.0);
             ctx.request_repaint();
         }
 
+        self.barra_superior(ctx);
+        self.panel_derecho(ctx);
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let (respuesta, painter) =
+                ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+            let rect = respuesta.rect;
+            let layout = vista::calcular_layout(rect, self.modo);
+
+            self.manejar_entrada_puntero(ui, &respuesta, &layout);
+            self.actualizar_ancla_camara();
+
+            let alcance = self.alcance_sistema();
+            let mut render = ContextoRender {
+                cuerpos: &self.cuerpos,
+                estelas: &self.estelas,
+                camara_3d: &self.camara_3d,
+                camara_2d: &self.camara_2d,
+                texturas: &mut self.texturas,
+                mision: &self.mision,
+                seleccionado: self.seleccionado,
+                alcance_sistema: alcance,
+                mostrar_malla: self.mostrar_malla,
+                modo_presentacion: self.modo_presentacion,
+                reloj_rotacion: self.reloj_rotacion,
+            };
+            vista::dibujar_layout(ctx, &painter, &layout, &mut render);
+        });
+
+        self.manejar_entrada_teclado(ctx, dt_pared);
+    }
+}
+
+impl AppFractal {
+    fn barra_superior(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("barra").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Fractal Local");
@@ -495,7 +524,7 @@ impl eframe::App for AppFractal {
                 let mut elegido = self.escenario_id.clone();
                 egui::ComboBox::from_id_salt("escenario")
                     .selected_text(&self.escenario_nombre)
-                    .width(240.0)
+                    .width(220.0)
                     .show_ui(ui, |ui| {
                         for meta in &self.catalogo {
                             ui.selectable_value(&mut elegido, meta.id.clone(), &meta.nombre);
@@ -512,290 +541,388 @@ impl eframe::App for AppFractal {
                 if ui.button("↺ Reiniciar").clicked() {
                     self.reiniciar();
                 }
-                if ui.button("⌖ Cámara").on_hover_text("Reset zoom/pan al preset actual").clicked()
-                {
+                if ui.button("⌖ Cámara").on_hover_text("Restaura cámara 2D y 3D").clicked() {
                     self.reset_camara();
                 }
 
                 ui.separator();
                 ui.label("Vista");
-                ui.selectable_value(&mut self.modo, ModoVista::DosD, "2D");
-                if ui.selectable_value(&mut self.modo, ModoVista::TresD, "3D").clicked()
-                    && self.mostrar_malla
-                    && self.preset_camara == PresetCamara::Cenital
-                {
-                    // El pozo se lee mejor en oblicua que cenital.
-                    self.aplicar_preset_camara(PresetCamara::Oblicua);
-                }
+                ui.selectable_value(&mut self.modo, ModoVista::Solo2D, "2D");
+                ui.selectable_value(&mut self.modo, ModoVista::Solo3D, "3D");
+                ui.selectable_value(&mut self.modo, ModoVista::Dividida, "Dividida");
 
                 ui.separator();
                 ui.label("Cámara");
-                let mut preset = self.preset_camara;
                 for p in [PresetCamara::Cenital, PresetCamara::Oblicua, PresetCamara::Perfil] {
-                    if ui.selectable_label(preset == p, p.etiqueta()).clicked() {
-                        preset = p;
-                    }
-                }
-                if preset != self.preset_camara {
-                    self.aplicar_preset_camara(preset);
-                    if preset != PresetCamara::Cenital {
-                        self.modo = ModoVista::TresD;
+                    if ui.selectable_label(self.camara_3d.preset == p, p.etiqueta()).clicked() {
+                        self.camara_3d.aplicar_preset(p);
+                        if p != PresetCamara::Cenital && self.modo == ModoVista::Solo2D {
+                            self.modo = ModoVista::Dividida;
+                        }
                     }
                 }
 
                 ui.separator();
                 ui.label("Velocidad");
                 ui.add(egui::Slider::new(&mut self.velocidad, 0.1..=4.0));
-                ui.checkbox(&mut self.mostrar_malla, "Pozo gravitatorio")
-                    .on_hover_text("2D: sábana · 3D: tejido/curvatura (potencial Φ)");
+                ui.checkbox(&mut self.mostrar_malla, "Malla / Pozo")
+                    .on_hover_text("2D: malla deformada · 3D: pozo gravitatorio Φ");
                 ui.checkbox(&mut self.auto_camara, "Auto-cámara")
-                    .on_hover_text("Recentra al núcleo; se apaga al hacer zoom/pan manual");
-                ui.checkbox(&mut self.seguir_seleccion, "Seguir selección")
-                    .on_hover_text("La cámara mira al cuerpo seleccionado");
-                ui.checkbox(&mut self.modo_presentacion, "Presentación")
-                    .on_hover_text("Estelas largas con fade — figuras del catálogo periódico");
-                ui.checkbox(&mut self.orbitar_camara, "Orbitar")
-                    .on_hover_text("Gira la cámara 3D despacio (útil en proyección)");
-                ui.add(
-                    egui::Slider::new(&mut self.zoom, 0.05..=500_000.0)
-                        .logarithmic(true)
-                        .text("Zoom"),
-                );
-                if self.modo == ModoVista::TresD {
-                    ui.add(
-                        egui::Slider::new(&mut self.distancia_camara, 0.55..=8.0)
-                            .text("Dist. cámara"),
-                    );
-                }
-                if ui.button("⊡ Encuadrar").on_hover_text("Doble clic · enfoca sistema o selección").clicked()
-                {
+                    .on_hover_text("Recentra suavemente; se desactiva al mover/zoomear a mano");
+                ui.checkbox(&mut self.camara_3d.seguir_seleccion, "Seguir selección");
+                ui.checkbox(&mut self.modo_presentacion, "Presentación");
+                ui.checkbox(&mut self.camara_3d.orbitar_auto, "Orbitar");
+
+                if ui.button("⊡ Encuadrar").on_hover_text("Tecla C o doble clic").clicked() {
                     self.encuadrar();
                 }
-                if self.trayectoria.is_some() {
-                    let antes = self.fisica_real;
-                    ui.checkbox(&mut self.fisica_real, "Física real ⚠")
-                        .on_hover_text(
-                            "OFF (recomendado): coreografía — un período en bucle, la figura se mantiene.\n\
-                             ON: integra con Verlet de verdad. Casi todas estas órbitas son inestables: \
-                             en segundos alguien sale disparado y parece «congelado» al alejarse.",
-                        );
-                    if self.fisica_real && !antes {
-                        self.pausa_por_eyeccion = false;
-                        self.estelas = vec![Vec::new(); self.cuerpos.len()];
-                    }
-                    if !self.fisica_real && antes {
-                        // Volver al bucle limpio.
-                        self.reiniciar();
-                    }
-                }
-                ui.separator();
-                ui.monospace(format!("t = {:.3e} s", self.tiempo));
-                if self.trayectoria.is_some() && !self.fisica_real {
-                    ui.monospace(format!("fase {:.1}%", self.fase_orbita * 100.0));
-                }
-                let e = energia_total(&self.cuerpos);
-                ui.monospace(format!("E = {:.6e} J", e));
-                ui.monospace(format!(
-                    "zoom {:.2}× · dist {:.2}",
-                    self.zoom, self.distancia_camara
-                ));
-                let (n_real, n_tex) = self.texturas.conteo();
-                if n_tex > 0 {
-                    let col = if n_real == n_tex {
-                        Color32::from_rgb(120, 200, 160)
-                    } else {
-                        Color32::from_rgb(255, 180, 90)
-                    };
-                    ui.colored_label(col, format!("texturas {n_real}/{n_tex}"));
-                }
-                if self.pausa_por_eyeccion {
-                    ui.colored_label(
-                        Color32::from_rgb(255, 120, 100),
-                        "Sistema disuelto (eyección). Reinicia o desactiva Física real.",
-                    );
-                } else if !self.escapados.is_empty() {
-                    ui.colored_label(
-                        Color32::from_rgb(255, 180, 90),
-                        format!("Eyección: {} — cámara en el núcleo", self.escapados.join(", ")),
-                    );
-                }
-            });
-        });
-
-        egui::SidePanel::right("sandbox").default_width(280.0).resizable(true).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-            mision::ui_panel_mision(
-                ui,
-                &mut self.mision,
-                &mut self.cuerpos,
-                self.seleccionado,
-                self.dt,
-            );
-            ui.separator();
-            ui.heading("Sandbox");
-            ui.label("Clic en un cuerpo para editar masa y velocidad en vivo.");
-            ui.separator();
-
-                let nombres: Vec<(String, String)> =
-                    self.cuerpos.iter().map(|c| (c.id.clone(), c.nombre.clone())).collect();
-                for (i, (_id, nombre)) in nombres.iter().enumerate() {
-                    let sel = self.seleccionado == Some(i);
-                    let texto = if sel { format!("● {nombre}") } else { format!("○ {nombre}") };
-                    if ui
-                        .add_sized([ui.available_width(), 28.0], egui::Button::new(texto).selected(sel))
+                if self.seleccionado.is_some()
+                    && ui
+                        .button("⬇ Superficie")
+                        .on_hover_text("Acercarse a la superficie del planeta (V)")
                         .clicked()
+                {
+                    self.ir_a_superficie();
+                }
+
+                self.barra_telemetria(ui);
+            });
+
+            if let Some(err) = self.ultimo_error.clone() {
+                ui.horizontal(|ui| {
+                    ui.colored_label(Color32::from_rgb(255, 110, 95), format!("Error: {err}"));
+                    if ui.small_button("Cerrar").clicked() {
+                        self.ultimo_error = None;
+                    }
+                });
+            }
+        });
+    }
+
+    fn barra_telemetria(&mut self, ui: &mut egui::Ui) {
+        if self.trayectoria.is_some() {
+            let antes = self.fisica_real;
+            ui.checkbox(&mut self.fisica_real, "Física real ⚠");
+            if self.fisica_real && !antes {
+                self.pausa_por_eyeccion = false;
+                self.estelas.limpiar();
+            }
+            if !self.fisica_real && antes {
+                self.reiniciar();
+            }
+        }
+        ui.separator();
+        ui.monospace(format!("t = {:.3e} s", self.tiempo));
+        ui.monospace(format!("E = {:.5e} J", energia_total(&self.cuerpos)));
+        let zoom_vis = if self.modo == ModoVista::Solo2D {
+            self.camara_2d.zoom
+        } else {
+            self.camara_3d.zoom_efectivo()
+        };
+        let zoom_txt = if zoom_vis >= 1.0e4 || zoom_vis < 1.0e-2 {
+            format!("zoom {zoom_vis:.2e}×")
+        } else {
+            format!("zoom {zoom_vis:.2}×")
+        };
+        ui.monospace(zoom_txt);
+        if self.modo != ModoVista::Solo2D {
+            let (cerca, lejos) = self.camara_3d.planos_recorte(self.alcance_sistema());
+            ui.monospace(format!(
+                "dist {} · clip [{:.1e}, {:.1e}] m",
+                formatear_distancia_m(self.camara_3d.distancia),
+                cerca,
+                lejos
+            ));
+        }
+        let (n_real, n_tex) = self.texturas.conteo();
+        if n_tex > 0 {
+            let col = if n_real == n_tex {
+                Color32::from_rgb(120, 200, 160)
+            } else {
+                Color32::from_rgb(255, 180, 90)
+            };
+            ui.colored_label(col, format!("texturas {n_real}/{n_tex}"));
+        }
+        if self.pausa_por_eyeccion {
+            ui.colored_label(
+                Color32::from_rgb(255, 120, 100),
+                "Sistema disuelto (eyección). Reinicia o desactiva Física real.",
+            );
+        } else if !self.escapados.is_empty() {
+            ui.colored_label(
+                Color32::from_rgb(255, 180, 90),
+                format!("Eyección: {}", self.escapados.join(", ")),
+            );
+        }
+    }
+
+    fn panel_derecho(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("sandbox").default_width(290.0).resizable(true).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                mision::ui_panel_mision(
+                    ui,
+                    &mut self.mision,
+                    &mut self.cuerpos,
+                    self.seleccionado,
+                    self.dt,
+                );
+                ui.separator();
+                ui.heading("Cuerpos y Sandbox");
+                let nombres: Vec<String> = self.cuerpos.iter().map(|c| c.nombre.clone()).collect();
+                for (i, nombre) in nombres.iter().enumerate() {
+                    let sel = self.seleccionado == Some(i);
+                    let txt = if sel { format!("● {nombre}") } else { format!("○ {nombre}") };
+                    if ui.add_sized([ui.available_width(), 26.0], egui::Button::new(txt).selected(sel)).clicked()
                     {
                         self.seleccionado = Some(i);
                     }
                 }
-
-            ui.separator();
-            if let Some(idx) = self.seleccionado
-                && idx < self.cuerpos.len()
-            {
-                let c = &mut self.cuerpos[idx];
-                ui.strong(&c.nombre);
-                ui.add_space(4.0);
-
-                let mut log_masa = c.masa.max(1.0).log10() as f32;
-                ui.label("Masa (log₁₀ kg)");
-                if ui.add(egui::Slider::new(&mut log_masa, 18.0..=31.0)).changed() {
-                    c.masa = 10f64.powf(log_masa as f64).max(1.0);
+                ui.separator();
+                self.panel_cuerpo_seleccionado(ui);
+                ui.separator();
+                ui.label("Texturas");
+                for c in &self.cuerpos {
+                    let ok = self.texturas.es_real(&c.id);
+                    let ruta = self.texturas.ruta_de(&c.id);
+                    let msg = match (ok, ruta) {
+                        (true, Some(p)) => format!(
+                            "✓ {} ← {}",
+                            c.nombre,
+                            p.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                        ),
+                        (_, Some(p)) => format!("✗ {} (falló {})", c.nombre, p.display()),
+                        _ => format!("○ {} (procedural rotatorio)", c.nombre),
+                    };
+                    ui.colored_label(
+                        if ok {
+                            Color32::from_rgb(120, 200, 160)
+                        } else {
+                            Color32::from_gray(170)
+                        },
+                        msg,
+                    );
                 }
-                ui.monospace(format!("m = {:.4e} kg", c.masa));
+                ui.separator();
+                ui.weak("Linux ratón/teclado: rueda zoom infinito · arrastre órbita 3D · Shift/medio pan · WASD/QE vuelo libre · V superficie · 2/3/4 vistas · C encuadrar · F reset");
+            });
+        });
+    }
 
-                ui.add_space(6.0);
-                ui.label("Velocidad (m/s)");
-                let vel_speed = c.velocidad.norma().max(1.0) * 0.01 + 0.1;
-                ui.horizontal(|ui| {
-                    ui.label("vx");
-                    ui.add(egui::DragValue::new(&mut c.velocidad.x).speed(vel_speed));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("vy");
-                    ui.add(egui::DragValue::new(&mut c.velocidad.y).speed(vel_speed));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("vz");
-                    ui.add(egui::DragValue::new(&mut c.velocidad.z).speed(vel_speed));
-                });
+    fn panel_cuerpo_seleccionado(&mut self, ui: &mut egui::Ui) {
+        let Some(idx) = self.seleccionado.filter(|&i| i < self.cuerpos.len()) else {
+            ui.weak("Ningún cuerpo seleccionado.");
+            return;
+        };
+        let (id, radio_esc) = {
+            let c = &self.cuerpos[idx];
+            (c.id.clone(), c.radio)
+        };
+        let props = propiedades_cuerpo(&id, radio_esc);
+        let es_catalogo = datos_planeta(&id).is_some();
 
-                ui.add_space(8.0);
-                if ui.button("Detener cuerpo (v = 0)").clicked() {
-                    c.velocidad = Vec3::cero();
-                }
-                if ui.button("Quitar selección").clicked() {
-                    self.seleccionado = None;
-                }
-            } else {
-                ui.weak("Ningún cuerpo seleccionado.");
-            }
+        ui.strong(&self.cuerpos[idx].nombre);
+        ui.monospace(format!("Radio: {:.1} km", props.radio_real_m / 1_000.0));
+        if props.periodo_orbital_s > 0.0 {
+            ui.monospace(format!(
+                "Período orb.: {:.1} d (log {:.2})",
+                props.periodo_orbital_s / DIA,
+                periodo_orbital_logaritmico(props.periodo_orbital_s)
+            ));
+        }
+        let rot_horas = props.periodo_rotacion_s.abs() / 3600.0;
+        let sentido = if props.periodo_rotacion_s < 0.0 { "retrógrada" } else { "prógrada" };
+        ui.monospace(format!("Rotación: {rot_horas:.2} h ({sentido})"));
+        ui.monospace(format!("Inclinación eje: {:.2}°", props.inclinacion_eje_grados));
+        if !es_catalogo {
+            ui.weak("(Valores de catálogo por defecto para cuerpo genérico)");
+        }
 
-            ui.add_space(12.0);
-            ui.separator();
-            ui.heading("Presentar");
-            ui.weak(
-                "Órbitas periódicas planas (Observable/@rreusser · IPB): mariposa, libélula, yin-yang, madeja, polilla, Broucke, figure-8.",
-            );
-            ui.label("Consejo: 2D o cámara Cenital + Presentación ON para ver la figura de la estela.");
-            if self.trayectoria.is_some() {
-                ui.colored_label(
-                    Color32::from_rgb(120, 200, 160),
-                    "Por defecto: coreografía (período en bucle). «Física real» integra Verlet y casi siempre eyecta — por eso parece que se congelan.",
-                );
+        ui.horizontal(|ui| {
+            if ui.button("Enfocar").clicked() {
+                self.encuadrar();
             }
-            ui.add_space(6.0);
-            ui.label("Texturas");
-            for c in &self.cuerpos {
-                let ok = self.texturas.es_real(&c.id);
-                let ruta = self.texturas.ruta_de(&c.id);
-                let msg = match (ok, ruta) {
-                    (true, Some(p)) => format!("✓ {} ← {}", c.nombre, p.file_name().and_then(|n| n.to_str()).unwrap_or("?")),
-                    (_, Some(p)) => format!("✗ {} (falló {})", c.nombre, p.display()),
-                    _ => format!("✗ {} (sin PNG)", c.nombre),
-                };
-                ui.colored_label(
-                    if ok { Color32::from_rgb(120, 200, 160) } else { Color32::from_rgb(255, 140, 100) },
-                    msg,
-                );
+            if ui.button("Superficie (1ª pers.)").clicked() {
+                self.ir_a_superficie();
             }
-            ui.add_space(8.0);
-            ui.weak("Atajos: rueda zoom · Alt+rueda dist · Shift/medio pan 3D · C encuadrar · +/- zoom · Espacio pausa · G malla · R reiniciar · F reset cam · P presentación · O orbitar");
-            }); // ScrollArea
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let (respuesta, painter) =
-                ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-            let rect = respuesta.rect;
+        let c = &mut self.cuerpos[idx];
+        let mut log_masa = c.masa.max(1.0).log10() as f32;
+        ui.label("Masa (log₁₀ kg)");
+        if ui.add(egui::Slider::new(&mut log_masa, 18.0..=31.0)).changed() {
+            c.masa = 10f64.powf(log_masa as f64).max(1.0);
+        }
+        ui.monospace(format!("m = {:.4e} kg", c.masa));
 
-            // Zoom exponencial hacia el cursor (rueda). Alt = distancia 3D.
-            let (scroll, alt) = ui.input(|i| {
-                let d = i.smooth_scroll_delta.y;
-                (d, i.modifiers.alt)
+        let vel_speed = c.velocidad.norma().max(1.0) * 0.01 + 0.1;
+        for (lbl, comp) in
+            [("vx", &mut c.velocidad.x), ("vy", &mut c.velocidad.y), ("vz", &mut c.velocidad.z)]
+        {
+            ui.horizontal(|ui| {
+                ui.label(lbl);
+                ui.add(egui::DragValue::new(comp).speed(vel_speed));
             });
-            if respuesta.hovered() && scroll.abs() > 0.0 {
-                if alt && self.modo == ModoVista::TresD {
-                    // Acercar/alejar la órbita de cámara.
-                    let f = (1.0 - scroll * 0.0018).clamp(0.82, 1.22);
-                    self.distancia_camara = (self.distancia_camara * f).clamp(0.55, 8.0);
-                } else if let Some(pos) = respuesta.hover_pos() {
-                    let antes = self.zoom;
-                    // Exponencial agresivo: un notch ≈ ×1.22 (llegar a planetas en pocas ruedas).
-                    let pasos = (scroll / 35.0).clamp(-6.0, 6.0);
-                    self.zoom = (self.zoom * 1.22f32.powf(pasos)).clamp(0.05, 500_000.0);
-                    let origen = rect.center() + self.pan;
-                    let offset = pos - origen;
-                    let ratio = self.zoom / antes.max(1e-6);
-                    self.pan += offset * (1.0 - ratio);
-                    if (self.zoom / antes - 1.0).abs() > 0.03 {
+        }
+        ui.horizontal(|ui| {
+            if ui.button("v = 0").clicked() {
+                c.velocidad = Vec3::cero();
+            }
+            if ui.button("Deseleccionar").clicked() {
+                self.seleccionado = None;
+                self.camara_3d.seguir_seleccion = false;
+            }
+        });
+    }
+
+    fn manejar_entrada_puntero(
+        &mut self,
+        ui: &egui::Ui,
+        respuesta: &egui::Response,
+        layout: &LayoutVistas,
+    ) {
+        let alcance = self.alcance_sistema();
+        let (scroll_y, pinch, shift) = ui.input(|i| {
+            let s = if i.smooth_scroll_delta.y.abs() > 0.01 {
+                i.smooth_scroll_delta.y
+            } else {
+                i.raw_scroll_delta.y
+            };
+            (s, i.zoom_delta(), i.modifiers.shift)
+        });
+
+        let pos_puntero = respuesta.hover_pos().or_else(|| respuesta.interact_pointer_pos());
+        let destino = pos_puntero.map(|p| vista::objetivo_puntero(layout, p)).unwrap_or(
+            if layout.rect_3d.is_some() {
+                DestinoEntrada::Panel3D
+            } else {
+                DestinoEntrada::Panel2D
+            },
+        );
+
+        if respuesta.hovered() && (scroll_y.abs() > 0.01 || (pinch - 1.0).abs() > 0.001) {
+            let factor = if (pinch - 1.0).abs() > 0.001 {
+                pinch as f64
+            } else {
+                let pasos = (scroll_y as f64 / 35.0).clamp(-6.0, 6.0);
+                1.22_f64.powf(pasos)
+            };
+            match destino {
+                DestinoEntrada::Panel2D => {
+                    if let (Some(r2), Some(pos)) = (layout.rect_2d, pos_puntero) {
+                        self.camara_2d.aplicar_zoom_hacia_cursor(factor, pos, alcance, r2);
                         self.auto_camara = false;
                     }
+                }
+                DestinoEntrada::Panel3D => {
+                    self.camara_3d.aplicar_zoom(factor);
+                    self.auto_camara = false;
                 }
             }
+        }
 
-            match self.modo {
-                ModoVista::DosD => {
-                    if respuesta.dragged_by(egui::PointerButton::Primary)
-                        || respuesta.dragged_by(egui::PointerButton::Middle)
-                    {
-                        self.pan += respuesta.drag_delta();
-                        self.auto_camara = false;
-                    }
+        if respuesta.drag_started() {
+            self.arrastre_activo = Some(destino);
+        }
+        let destino_drag = self.arrastre_activo.unwrap_or(destino);
+
+        match destino_drag {
+            DestinoEntrada::Panel2D => {
+                if let Some(r2) = layout.rect_2d
+                    && (respuesta.dragged_by(egui::PointerButton::Primary)
+                        || respuesta.dragged_by(egui::PointerButton::Middle))
+                {
+                    self.camara_2d.panear_pantalla(respuesta.drag_delta(), alcance, r2);
+                    self.auto_camara = false;
                 }
-                ModoVista::TresD => {
-                    let shift = ui.input(|i| i.modifiers.shift);
+            }
+            DestinoEntrada::Panel3D => {
+                if let Some(r3) = layout.rect_3d {
                     if (respuesta.dragged_by(egui::PointerButton::Primary) && shift)
                         || respuesta.dragged_by(egui::PointerButton::Middle)
                     {
-                        // Pan en 3D (Shift+arrastre o rueda central).
-                        self.pan += respuesta.drag_delta();
+                        self.camara_3d.panear_pantalla(respuesta.drag_delta(), r3);
                         self.auto_camara = false;
                     } else if respuesta.dragged_by(egui::PointerButton::Primary)
                         || respuesta.dragged_by(egui::PointerButton::Secondary)
                     {
                         let d = respuesta.drag_delta();
-                        self.yaw += d.x * 0.007;
-                        self.pitch = (self.pitch + d.y * 0.007).clamp(-1.45, 1.45);
+                        self.camara_3d.orbitar(-(d.x as f64) * 0.007, (d.y as f64) * 0.007);
                     }
                 }
             }
+        }
 
-            if respuesta.double_clicked() {
+        if !respuesta.dragged() {
+            self.arrastre_activo = None;
+        }
+
+        if respuesta.double_clicked() {
+            if destino == DestinoEntrada::Panel2D && layout.es_recuadro_2d {
+                self.camara_2d.reset();
+            } else {
                 self.encuadrar();
             }
+        }
 
-            // Clic: seleccionar cuerpo más cercano.
-            if respuesta.clicked()
-                && let Some(pos) = respuesta.interact_pointer_pos()
-            {
-                self.seleccionado = self.pick_cuerpo(pos, rect);
-            }
+        if respuesta.clicked()
+            && let Some(pos) = respuesta.interact_pointer_pos()
+        {
+            self.seleccionado = match destino {
+                DestinoEntrada::Panel2D => layout
+                    .rect_2d
+                    .and_then(|r2| self.pick_cuerpo_2d(pos, r2, layout.es_recuadro_2d)),
+                DestinoEntrada::Panel3D => {
+                    layout.rect_3d.and_then(|r3| self.pick_cuerpo_3d(pos, r3))
+                }
+            };
+        }
+    }
 
-            self.dibujar_escena(ctx, &painter, rect);
-        });
+    fn manejar_entrada_teclado(&mut self, ctx: &egui::Context, dt_pared: f64) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let mut vuelo = (0.0_f64, 0.0_f64, 0.0_f64);
+        let mut vel_vuelo = 1.0_f64;
+        let mut orbita_tec = (0.0_f64, 0.0_f64);
 
         ctx.input(|i| {
+            if i.modifiers.shift {
+                vel_vuelo = 3.0;
+            } else if i.modifiers.alt {
+                vel_vuelo = 0.25;
+            }
+            if i.key_down(egui::Key::W) {
+                vuelo.0 += 1.0;
+            }
+            if i.key_down(egui::Key::S) {
+                vuelo.0 -= 1.0;
+            }
+            if i.key_down(egui::Key::D) {
+                vuelo.1 += 1.0;
+            }
+            if i.key_down(egui::Key::A) {
+                vuelo.1 -= 1.0;
+            }
+            if i.key_down(egui::Key::E) {
+                vuelo.2 += 1.0;
+            }
+            if i.key_down(egui::Key::Q) {
+                vuelo.2 -= 1.0;
+            }
+            if i.key_down(egui::Key::ArrowLeft) {
+                orbita_tec.0 += 1.6 * dt_pared;
+            }
+            if i.key_down(egui::Key::ArrowRight) {
+                orbita_tec.0 -= 1.6 * dt_pared;
+            }
+            if i.key_down(egui::Key::ArrowUp) {
+                orbita_tec.1 += 1.3 * dt_pared;
+            }
+            if i.key_down(egui::Key::ArrowDown) {
+                orbita_tec.1 -= 1.3 * dt_pared;
+            }
+
             if i.key_pressed(egui::Key::Space) {
                 self.pausado = !self.pausado;
             }
@@ -811,473 +938,265 @@ impl eframe::App for AppFractal {
             if i.key_pressed(egui::Key::C) {
                 self.encuadrar();
             }
+            if i.key_pressed(egui::Key::V) {
+                self.ir_a_superficie();
+            }
             if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
-                self.zoom = (self.zoom * 1.4).clamp(0.05, 500_000.0);
-                self.auto_camara = false;
+                self.aplicar_zoom_teclado(1.35);
             }
             if i.key_pressed(egui::Key::Minus) {
-                self.zoom = (self.zoom / 1.4).clamp(0.05, 500_000.0);
-                self.auto_camara = false;
+                self.aplicar_zoom_teclado(1.0 / 1.35);
             }
-            if i.key_pressed(egui::Key::Num2) && !i.modifiers.shift {
-                self.modo = ModoVista::DosD;
-            }
-            if i.key_pressed(egui::Key::Num3) && !i.modifiers.shift {
-                self.modo = ModoVista::TresD;
-            }
-            if i.key_pressed(egui::Key::OpenBracket) || i.key_pressed(egui::Key::PageUp) {
-                self.escenario_siguiente(-1);
-            }
-            if i.key_pressed(egui::Key::CloseBracket) || i.key_pressed(egui::Key::PageDown) {
-                self.escenario_siguiente(1);
-            }
-            if i.key_pressed(egui::Key::P) {
-                self.modo_presentacion = !self.modo_presentacion;
-            }
-            if i.key_pressed(egui::Key::Num1) {
-                self.aplicar_preset_camara(PresetCamara::Cenital);
-            }
-            if i.key_pressed(egui::Key::Num2) && i.modifiers.shift {
-                self.aplicar_preset_camara(PresetCamara::Oblicua);
-                self.modo = ModoVista::TresD;
-            }
-            if i.key_pressed(egui::Key::Num3) && i.modifiers.shift {
-                self.aplicar_preset_camara(PresetCamara::Perfil);
-                self.modo = ModoVista::TresD;
-            }
-            if i.key_pressed(egui::Key::O) {
-                self.orbitar_camara = !self.orbitar_camara;
-            }
+            self.procesar_teclas_vista_y_escenario(i);
         });
+
+        if vuelo != (0.0, 0.0, 0.0) {
+            if self.modo == ModoVista::Solo2D {
+                let paso_m = (self.alcance_sistema() / self.camara_2d.zoom.max(1e-5))
+                    * 0.65
+                    * vel_vuelo
+                    * dt_pared;
+                self.camara_2d.desplazamiento[0] += vuelo.1 * paso_m;
+                self.camara_2d.desplazamiento[1] += vuelo.0 * paso_m;
+                if vuelo.2 != 0.0 {
+                    let z_f = (1.0 + vuelo.2 * 1.4 * dt_pared).clamp(0.5, 2.0);
+                    self.camara_2d.zoom = (self.camara_2d.zoom * z_f).clamp(1.0e-5, 1.0e12);
+                }
+            } else {
+                self.camara_3d.desplazar_libre(vuelo.0, vuelo.1, vuelo.2, dt_pared, vel_vuelo);
+            }
+            self.auto_camara = false;
+            ctx.request_repaint();
+        }
+        if orbita_tec != (0.0, 0.0) {
+            if self.modo == ModoVista::Solo2D {
+                let paso_m =
+                    (self.alcance_sistema() / self.camara_2d.zoom.max(1e-5)) * 0.55 * dt_pared;
+                self.camara_2d.desplazamiento[0] -= orbita_tec.0 * paso_m;
+                self.camara_2d.desplazamiento[1] += orbita_tec.1 * paso_m;
+                self.auto_camara = false;
+            } else {
+                self.camara_3d.orbitar(orbita_tec.0, orbita_tec.1);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn aplicar_zoom_teclado(&mut self, factor: f64) {
+        if self.modo == ModoVista::Solo2D {
+            self.camara_2d.zoom = (self.camara_2d.zoom * factor).clamp(1.0e-5, 1.0e12);
+        } else {
+            self.camara_3d.aplicar_zoom(factor);
+        }
+        self.auto_camara = false;
+    }
+
+    fn procesar_teclas_vista_y_escenario(&mut self, i: &egui::InputState) {
+        if i.key_pressed(egui::Key::Num2) && !i.modifiers.shift {
+            self.modo = ModoVista::Solo2D;
+        }
+        if i.key_pressed(egui::Key::Num3) && !i.modifiers.shift {
+            self.modo = ModoVista::Solo3D;
+        }
+        if i.key_pressed(egui::Key::Num4) && !i.modifiers.shift {
+            self.modo = ModoVista::Dividida;
+        }
+        if i.key_pressed(egui::Key::Num1) {
+            self.camara_3d.aplicar_preset(PresetCamara::Cenital);
+        }
+        if i.key_pressed(egui::Key::Num2) && i.modifiers.shift {
+            self.camara_3d.aplicar_preset(PresetCamara::Oblicua);
+        }
+        if i.key_pressed(egui::Key::Num3) && i.modifiers.shift {
+            self.camara_3d.aplicar_preset(PresetCamara::Perfil);
+        }
+        if i.key_pressed(egui::Key::OpenBracket) || i.key_pressed(egui::Key::PageUp) {
+            self.escenario_siguiente(-1);
+        }
+        if i.key_pressed(egui::Key::CloseBracket) || i.key_pressed(egui::Key::PageDown) {
+            self.escenario_siguiente(1);
+        }
+        if i.key_pressed(egui::Key::P) {
+            self.modo_presentacion = !self.modo_presentacion;
+        }
+        if i.key_pressed(egui::Key::O) {
+            self.camara_3d.orbitar_auto = !self.camara_3d.orbitar_auto;
+        }
     }
 }
 
-impl AppFractal {
-    fn pick_cuerpo(&self, screen: Pos2, rect: Rect) -> Option<usize> {
-        let cm = self.centro_vista();
-        let mut mejor = None;
-        let mut mejor_d = f32::INFINITY;
-        for (i, c) in self.cuerpos.iter().enumerate() {
-            if c.es_escombro() {
-                continue;
-            }
-            let rx = (c.posicion.x - cm.x) as f32;
-            let ry = (c.posicion.y - cm.y) as f32;
-            let rz = (c.posicion.z - cm.z) as f32;
-            let p = self.proyectar_rel(rx, ry, rz, rect);
-            let r_px = self.radio_pantalla(i, rect, self.profundidad_3d(rx, ry, rz));
-            let d = (p - screen).length();
-            let hit = (r_px + 14.0).max(22.0);
-            if d < hit && d < mejor_d {
-                mejor_d = d;
-                mejor = Some(i);
-            }
+fn formatear_distancia_m(m: f64) -> String {
+    if m >= UA * 0.1 {
+        format!("{:.2} UA", m / UA)
+    } else if m >= 1.0e9 {
+        format!("{:.2} M km", m / 1.0e9)
+    } else if m >= 1.0e3 {
+        format!("{:.1} km", m / 1.0e3)
+    } else {
+        format!("{m:.1} m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_cambia_vistas_y_acerca_a_superficie() {
+        let catalogo = escenario::listar_escenarios();
+        let esc = escenario::cargar_por_id("sistema_solar", &catalogo)
+            .unwrap_or_else(|_| escenario::tres_cuerpos_figure8());
+        let mut app = AppFractal::desde_escenario(catalogo, esc);
+        assert_eq!(app.modo, ModoVista::Dividida);
+
+        app.modo = ModoVista::Solo2D;
+        assert_eq!(app.modo, ModoVista::Solo2D);
+        app.modo = ModoVista::Solo3D;
+        assert_eq!(app.modo, ModoVista::Solo3D);
+
+        app.avanzar(4);
+        assert!(app.tiempo > 0.0);
+        if let Some(tierra_idx) = app.cuerpos.iter().position(|c| c.id == "tierra") {
+            app.seleccionado = Some(tierra_idx);
+            app.ir_a_superficie();
+            assert!(app.camara_3d.seguir_seleccion);
+            assert!(app.camara_3d.distancia < 1.0e7);
         }
-        mejor
     }
 
-    fn proyectar_rel(&self, x: f32, y: f32, z: f32, rect: Rect) -> Pos2 {
-        match self.modo {
-            ModoVista::DosD => {
-                // alcance_vista ya incorpora el zoom (no multiplicar otra vez).
-                let mitad = self.alcance_vista() as f32;
-                let cx = rect.center().x + self.pan.x;
-                let cy = rect.center().y + self.pan.y;
-                let sx = rect.width() * 0.48 / mitad;
-                let sy = rect.height() * 0.48 / mitad;
-                let s = sx.min(sy);
-                Pos2::new(cx + x * s, cy - y * s)
-            }
-            ModoVista::TresD => self.proyectar_3d(x, y, z, rect),
-        }
+    #[test]
+    fn formateo_distancia_cubre_metros_km_y_ua() {
+        assert_eq!(formatear_distancia_m(50.0), "50.0 m");
+        assert_eq!(formatear_distancia_m(12_500.0), "12.5 km");
+        assert!(formatear_distancia_m(UA).ends_with("UA"));
     }
 
-    fn proyectar_3d(&self, x: f32, y: f32, z: f32, rect: Rect) -> Pos2 {
-        let escala = self.alcance_vista() as f32;
-        let xn = x / escala;
-        let yn = y / escala;
-        let zn = z / escala;
+    #[test]
+    fn colision_demo_fragmenta_y_sigue_avanzando_sin_congelar() {
+        let catalogo = escenario::listar_escenarios();
+        let esc = escenario::cargar_por_id("colision_demo", &catalogo).expect("colision_demo");
+        let mut app = AppFractal::desde_escenario(catalogo, esc);
+        let mut vio_escombros = false;
+        let mut t_impacto = 0.0;
 
-        let cy = self.yaw.cos();
-        let sy = self.yaw.sin();
-        let cp = self.pitch.cos();
-        let sp = self.pitch.sin();
+        for _ in 0..400 {
+            let t_prev = app.tiempo;
+            app.avanzar(8);
+            assert!(app.tiempo > t_prev, "el reloj de simulación debe avanzar");
+            if app.cuerpos.iter().any(|c| c.es_escombro()) {
+                vio_escombros = true;
+                t_impacto = app.tiempo;
+                break;
+            }
+        }
+        assert!(vio_escombros, "la colisión entre dos planetas debe generar escombros visibles");
+        assert!(!app.pausado, "la simulación no debe pausarse ni congelarse tras el impacto");
 
-        // Rotación yaw (Y) luego pitch (X).
-        let x1 = xn * cy + zn * sy;
-        let z1 = -xn * sy + zn * cy;
-        let y2 = yn * cp - z1 * sp;
-        let z2 = yn * sp + z1 * cp;
-
-        let dist = self.distancia_camara.clamp(0.45, 8.0);
-        let z_cam = z2 + dist;
-        let f = 1.7 / z_cam.max(0.1);
-        let s = rect.width().min(rect.height()) * 0.46;
-        let cx = rect.center().x + self.pan.x;
-        let cy = rect.center().y + self.pan.y;
-        Pos2::new(cx + x1 * f * s, cy - y2 * f * s)
+        // Continúa avanzando después del impacto, incluso tras enfriarse y purgarse.
+        for _ in 0..600 {
+            let t_prev = app.tiempo;
+            app.avanzar(16);
+            assert!(app.tiempo > t_prev);
+        }
+        assert!(app.tiempo > t_impacto);
     }
 
-    /// Profundidad aproximada para ordenar cuerpos en 3D (mayor = más lejos).
-    fn profundidad_3d(&self, x: f32, y: f32, z: f32) -> f32 {
-        let escala = self.alcance_malla() as f32;
-        let xn = x / escala;
-        let yn = y / escala;
-        let zn = z / escala;
-        let cy = self.yaw.cos();
-        let sy = self.yaw.sin();
-        let cp = self.pitch.cos();
-        let sp = self.pitch.sin();
-        let z1 = -xn * sy + zn * cy;
-        yn * sp + z1 * cp
-    }
-
-    /// Radio visual en metros de mundo: exagerado para verse, pero **sin solapar**.
-    ///
-    /// En Sistema Solar, un Sol dibujado “a ojo” se come a Mercurio. Aquí el radio
-    /// visual nunca supera ~38 % de la distancia al vecino más cercano.
-    fn radio_visual_mundo(&self, idx: usize) -> f64 {
-        let c = &self.cuerpos[idx];
-        let exag = if self.cuerpos.len() >= 6 {
-            350.0
-        } else if c.es_escombro() {
-            40.0
-        } else {
-            90.0
-        };
-        let mut r = c.radio * exag;
-        let mut dmin = f64::INFINITY;
-        for (j, o) in self.cuerpos.iter().enumerate() {
-            if j == idx {
-                continue;
-            }
-            dmin = dmin.min(c.posicion.distancia(&o.posicion));
-        }
-        if dmin.is_finite() && dmin > 0.0 {
-            r = r.min(dmin * 0.38);
-        }
-        r.max(c.radio * 0.5).max(1.0)
-    }
-
-    /// Radio en pantalla: proyecta el radio visual de mundo (escala con zoom).
-    fn radio_pantalla(&self, idx: usize, rect: Rect, prof: f32) -> f32 {
-        let c = &self.cuerpos[idx];
-        let vista = self.centro_vista();
-        let r = self.radio_visual_mundo(idx);
-        let p0 = self.proyectar_rel(
-            (c.posicion.x - vista.x) as f32,
-            (c.posicion.y - vista.y) as f32,
-            (c.posicion.z - vista.z) as f32,
-            rect,
-        );
-        // Offset a lo largo de +X del mundo → tamaño aparente.
-        let p1 = self.proyectar_rel(
-            (c.posicion.x - vista.x + r) as f32,
-            (c.posicion.y - vista.y) as f32,
-            (c.posicion.z - vista.z) as f32,
-            rect,
-        );
-        let mut px = p0.distance(p1);
-        if self.modo == ModoVista::TresD {
-            px *= 1.08 - 0.15 * prof.clamp(-1.0, 1.5);
-        }
-        // Piso suave: se ven los planetas lejanos sin hinchar al Sol.
-        let min_px = if c.es_escombro() {
-            2.0
-        } else if self.cuerpos.len() >= 6 {
-            2.8
-        } else {
-            5.0
-        };
-        // De cerca: el planeta puede llenar casi media pantalla.
-        let max_px = rect.width().min(rect.height()) * 0.48;
-        px.clamp(min_px, max_px)
-    }
-
-    fn color_escombro(calor: f64) -> Color32 {
-        let t = calor.clamp(0.0, 1.0) as f32;
-        // Blanco-amarillo → naranja → rojo oscuro → ceniza.
-        let r = (255.0) as u8;
-        let g = (40.0 + 180.0 * t * t) as u8;
-        let b = (20.0 + 40.0 * t) as u8;
-        let a = (60.0 + 195.0 * t) as u8;
-        Color32::from_rgba_unmultiplied(r, g, b, a)
-    }
-
-    fn dibujar_escena(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
-        fondo::dibujar(painter, rect, self.pan, self.yaw);
-
-        // Precarga texturas reales cuanto antes (HUD del panel las consulta).
-        for (i, c) in self.cuerpos.iter().enumerate() {
-            let _ = self.texturas.obtener(ctx, &c.id, i);
-        }
-
-        if self.auto_camara && !self.seguir_seleccion {
-            // Recentra suave solo si no estamos siguiendo / arrastrando a mano.
-            self.pan *= 0.94;
-        }
-
-        if self.mostrar_malla {
-            match self.modo {
-                ModoVista::DosD => self.dibujar_malla_2d(painter, rect),
-                ModoVista::TresD => self.dibujar_pozo_3d(painter, rect),
-            }
-        }
-
-        let vista = self.centro_vista();
-        for (i, estela) in self.estelas.iter().enumerate() {
-            if estela.len() < 2 || i >= self.cuerpos.len() || self.cuerpos[i].es_escombro() {
-                continue;
-            }
-            let base = color_planeta(&self.cuerpos[i].id, i);
-            let puntos: Vec<Pos2> =
-                estela.iter().map(|p| self.proyectar_rel(p.x, p.y, p.z, rect)).collect();
-            if self.modo_presentacion {
-                let n = puntos.len().saturating_sub(1).max(1);
-                let grosor = 2.2_f32;
-                for (k, w) in puntos.windows(2).enumerate() {
-                    let t = (k as f32) / (n as f32);
-                    let a = (28.0 + 200.0 * t * t) as u8;
-                    let col = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a);
-                    painter.line_segment([w[0], w[1]], Stroke::new(grosor, col));
-                }
-            } else {
-                let color = base.gamma_multiply(0.55);
-                painter.add(egui::Shape::line(puntos, Stroke::new(1.5_f32, color)));
-            }
-        }
-
-        let mut orden: Vec<usize> = (0..self.cuerpos.len()).collect();
-        if self.modo == ModoVista::TresD {
-            orden.sort_by(|&a, &b| {
-                let pa = &self.cuerpos[a].posicion;
-                let pb = &self.cuerpos[b].posicion;
-                let da = self.profundidad_3d(
-                    (pa.x - vista.x) as f32,
-                    (pa.y - vista.y) as f32,
-                    (pa.z - vista.z) as f32,
-                );
-                let db = self.profundidad_3d(
-                    (pb.x - vista.x) as f32,
-                    (pb.y - vista.y) as f32,
-                    (pb.z - vista.z) as f32,
-                );
-                db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-
-        let escapados: std::collections::HashSet<usize> =
-            geometria_robusta(&self.cuerpos).2.into_iter().collect();
-
-        for &i in &orden {
-            let c = &self.cuerpos[i];
-            let rx = (c.posicion.x - vista.x) as f32;
-            let ry = (c.posicion.y - vista.y) as f32;
-            let rz = (c.posicion.z - vista.z) as f32;
-            let centro = self.proyectar_rel(rx, ry, rz, rect);
-            let prof = self.profundidad_3d(rx, ry, rz);
-            let radio_px = self.radio_pantalla(i, rect, prof);
-
-            // Eyecciones: marcador en el borde en vez de un punto perdido al infinito.
-            if escapados.contains(&i) && !c.es_escombro() {
-                let dir = (centro - rect.center()).normalized();
-                let borde = rect.center() + dir * (rect.width().min(rect.height()) * 0.46);
-                painter.circle_filled(borde, 5.0, color_planeta(&c.id, i));
-                painter.text(
-                    borde + Vec2::new(0.0, 10.0),
-                    egui::Align2::CENTER_TOP,
-                    format!("{} ↗", c.nombre),
-                    egui::FontId::proportional(11.0),
-                    Color32::from_rgb(255, 170, 120),
-                );
-                continue;
-            }
-
-            if c.es_escombro() {
-                // Roca ardiente: núcleo blanco-naranja + halo que se apaga.
-                let col = Self::color_escombro(c.calor);
-                let halo = radio_px * (1.4 + 0.8 * c.calor as f32);
-                painter.circle_filled(
-                    centro,
-                    halo,
-                    Color32::from_rgba_unmultiplied(col.r(), col.g() / 2, 0, (col.a() / 3).max(20)),
-                );
-                painter.circle_filled(centro, radio_px, col);
-                continue;
-            }
-
-            let tex = self.texturas.obtener(ctx, &c.id, i);
-            let side = radio_px * 2.2;
-            let img_rect = Rect::from_center_size(centro, Vec2::splat(side));
-            painter.image(
-                tex.id(),
-                img_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-
-            if self.seleccionado == Some(i) {
-                painter.circle_stroke(centro, radio_px + 4.0, Stroke::new(2.0_f32, Color32::WHITE));
-            } else {
-                painter.circle_stroke(
-                    centro,
-                    radio_px + 1.0,
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(80)),
-                );
-            }
-            painter.text(
-                centro + Vec2::new(0.0, radio_px + 10.0),
-                egui::Align2::CENTER_TOP,
-                &c.nombre,
-                egui::FontId::proportional(12.0),
-                Color32::from_gray(200),
-            );
-        }
-
-        if let Some(track_rect) = mision::rect_ground_track(rect, self.mision.mostrar_ground_track)
-        {
-            mision::fondo_track(painter, track_rect);
-            mision::dibujar_ground_track(painter, track_rect.shrink(14.0), &self.mision.track);
-        }
-
-        let modo = match self.modo {
-            ModoVista::DosD => "2D",
-            ModoVista::TresD => "3D · pozo Φ",
-        };
-        let integ = self.mision.integrador.etiqueta();
-        painter.text(
-            rect.left_bottom() + Vec2::new(12.0, -14.0),
-            egui::Align2::LEFT_BOTTOM,
-            format!(
-                "{modo} · {} · {integ} · P presentación · G pozo · R reiniciar · [ ] órbita",
-                self.preset_camara.etiqueta()
+    #[test]
+    fn absorcion_solar_en_app_no_genera_escombros_ni_bloquea() {
+        let cuerpos = vec![
+            Cuerpo::nuevo("sol", "Sol", 1.989e30, 6.957e8, Vec3::cero(), Vec3::cero()),
+            Cuerpo::nuevo(
+                "mercurio",
+                "Mercurio",
+                3.285e23,
+                2.4397e6,
+                Vec3::new(7.2e8, 0.0, 0.0),
+                Vec3::new(-1.0e5, 0.0, 0.0),
             ),
-            egui::FontId::proportional(12.0),
-            Color32::from_gray(140),
-        );
-    }
-
-    /// Potencial newtoniano suavizado Φ (negativo cerca de masas) → profundidad del pozo.
-    fn potencial_en(&self, x: f64, y: f64, alcance: f64) -> f64 {
-        let vista = self.centro_vista();
-        let soft = (alcance * 0.08).max(1.0);
-        let mut phi = 0.0_f64;
-        let mut m_tot = 0.0_f64;
-        for c in &self.cuerpos {
-            m_tot += c.masa;
-            let rx = (c.posicion.x - vista.x) - x;
-            let ry = (c.posicion.y - vista.y) - y;
-            let r = (rx * rx + ry * ry + soft * soft).sqrt();
-            phi -= c.masa / r;
-        }
-        if m_tot <= 0.0 {
-            return 0.0;
-        }
-        // Normaliza: 0 lejos, ~1 en el pozo más profundo típico.
-        let escala_phi = m_tot / (alcance * 0.35).max(soft);
-        (-phi / escala_phi).clamp(0.0, 1.35)
-    }
-
-    /// Malla 2D: sábana en el plano orbital con pozos (escala = vista actual).
-    fn dibujar_malla_2d(&self, painter: &egui::Painter, rect: Rect) {
-        let alcance = self.alcance_rejilla();
-        let n = 32;
-        let stroke = Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(100, 155, 210, 140));
-
-        let nodo = |ix: i32, iy: i32| -> (f32, f32, f32) {
-            let x = -alcance + (2.0 * alcance) * (ix as f64) / (n as f64);
-            let y = -alcance + (2.0 * alcance) * (iy as f64) / (n as f64);
-            let profund = self.potencial_en(x, y, alcance);
-            let z = -profund * alcance * 0.45;
-            (x as f32, y as f32, z as f32)
-        };
-
-        for iy in 0..=n {
-            let mut fila = Vec::with_capacity((n + 1) as usize);
-            for ix in 0..=n {
-                let (x, y, z) = nodo(ix, iy);
-                fila.push(self.proyectar_rel(x, y, z, rect));
-            }
-            painter.add(egui::Shape::line(fila, stroke));
-        }
-        for ix in 0..=n {
-            let mut col = Vec::with_capacity((n + 1) as usize);
-            for iy in 0..=n {
-                let (x, y, z) = nodo(ix, iy);
-                col.push(self.proyectar_rel(x, y, z, rect));
-            }
-            painter.add(egui::Shape::line(col, stroke));
-        }
-    }
-
-    /// Tejido 3D tipo «sábana elástica» / pozo gravitatorio (potencial Φ → hundimiento Z).
-    ///
-    /// No es la rejilla cúbica: se ve la curvatura del espacio-tiempo de juguete,
-    /// con color más cálido en el fondo del pozo.
-    fn dibujar_pozo_3d(&self, painter: &egui::Painter, rect: Rect) {
-        // Rejilla = campo visible: al hacer zoom las celdas siguen grandes en pantalla.
-        let alcance = self.alcance_rejilla();
-        let n = 30;
-
-        let mut nodos =
-            vec![vec![(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f64); (n + 1) as usize]; (n + 1) as usize];
-        for iy in 0..=n {
-            for ix in 0..=n {
-                let x = -alcance + (2.0 * alcance) * (ix as f64) / (n as f64);
-                let y = -alcance + (2.0 * alcance) * (iy as f64) / (n as f64);
-                let profund = self.potencial_en(x, y, alcance);
-                let z = -profund * alcance * 0.62;
-                nodos[iy as usize][ix as usize] = (x as f32, y as f32, z as f32, profund);
-            }
-        }
-
-        let color_prof = |p: f64| -> Color32 {
-            let t = (p / 1.2).clamp(0.0, 1.0) as f32;
-            // Azul frío lejos → ámbar en el pozo.
-            let r = (70.0 + 160.0 * t) as u8;
-            let g = (130.0 + 40.0 * (1.0 - t)) as u8;
-            let b = (200.0 * (1.0 - 0.55 * t)) as u8;
-            let a = (85.0 + 90.0 * t) as u8;
-            Color32::from_rgba_unmultiplied(r, g, b, a)
-        };
-
-        for iy in 0..=n {
-            for ix in 0..n {
-                let (x0, y0, z0, p0) = nodos[iy as usize][ix as usize];
-                let (x1, y1, z1, p1) = nodos[iy as usize][ix as usize + 1];
-                let a = self.proyectar_rel(x0, y0, z0, rect);
-                let b = self.proyectar_rel(x1, y1, z1, rect);
-                let col = color_prof(0.5 * (p0 + p1));
-                painter.line_segment([a, b], Stroke::new(1.15_f32, col));
-            }
-        }
-        for ix in 0..=n {
-            for iy in 0..n {
-                let (x0, y0, z0, p0) = nodos[iy as usize][ix as usize];
-                let (x1, y1, z1, p1) = nodos[iy as usize + 1][ix as usize];
-                let a = self.proyectar_rel(x0, y0, z0, rect);
-                let b = self.proyectar_rel(x1, y1, z1, rect);
-                let col = color_prof(0.5 * (p0 + p1));
-                painter.line_segment([a, b], Stroke::new(1.15_f32, col));
-            }
-        }
-
-        // Plano de referencia (z=0) muy suave — ancla visual del «tejido».
-        let z0 = 0.0_f32;
-        let corners = [
-            (-alcance as f32, -alcance as f32),
-            (alcance as f32, -alcance as f32),
-            (alcance as f32, alcance as f32),
-            (-alcance as f32, alcance as f32),
+            Cuerpo::nuevo(
+                "tierra",
+                "Tierra",
+                5.972e24,
+                6.371e6,
+                Vec3::new(UA, 0.0, 0.0),
+                Vec3::new(0.0, 29_780.0, 0.0),
+            ),
         ];
-        let stroke_ref = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-        for i in 0..4 {
-            let (x0, y0) = corners[i];
-            let (x1, y1) = corners[(i + 1) % 4];
-            painter.line_segment(
-                [self.proyectar_rel(x0, y0, z0, rect), self.proyectar_rel(x1, y1, z0, rect)],
-                stroke_ref,
-            );
+        let esc = EscenarioCargado {
+            id: "test_absorcion".into(),
+            nombre: "Absorción Solar".into(),
+            cuerpos,
+            dt: 600.0,
+            escala: UA,
+            trayectoria: None,
+        };
+        let mut app = AppFractal::desde_escenario(Vec::new(), esc);
+        for _ in 0..40 {
+            app.avanzar(4);
         }
+        assert_eq!(app.cuerpos.len(), 2, "Mercurio debió desaparecer absorbido por el Sol");
+        assert!(!app.cuerpos.iter().any(|c| c.es_escombro()));
+        assert!(app.cuerpos.iter().any(|c| c.id == "sol"));
+        assert!(app.cuerpos.iter().any(|c| c.id == "tierra"));
+    }
+
+    #[test]
+    fn avanzar_maneja_dt_invalido_y_cero_pasos_sin_corromper_tiempo() {
+        let catalogo = escenario::listar_escenarios();
+        let esc = escenario::cargar_por_id("colision_demo", &catalogo).expect("colision_demo");
+        let mut app = AppFractal::desde_escenario(catalogo, esc);
+        app.avanzar(0);
+        assert_eq!(app.tiempo, 0.0);
+
+        for bad_dt in [f64::NAN, f64::INFINITY, -10.0, 0.0] {
+            app.dt = bad_dt;
+            app.avanzar(4);
+            assert!(app.tiempo.is_finite() && app.tiempo == 0.0);
+        }
+    }
+
+    #[test]
+    fn navegacion_primera_persona_y_transicion_vistas_sin_regresion() {
+        let catalogo = escenario::listar_escenarios();
+        let esc = escenario::cargar_por_id("sistema_solar", &catalogo).expect("sistema_solar");
+        let mut app = AppFractal::desde_escenario(catalogo, esc);
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 800.0));
+
+        let idx_tierra = app.cuerpos.iter().position(|c| c.id == "tierra").expect("tierra");
+        let idx_marte = app.cuerpos.iter().position(|c| c.id == "marte").expect("marte");
+        app.seleccionado = Some(idx_tierra);
+        app.ir_a_superficie();
+        app.actualizar_ancla_camara();
+        let dist_sup = app.camara_3d.distancia;
+        assert!(dist_sup < 1.0e7);
+
+        // Órbita, paneo, vuelo libre y zoom en primera persona.
+        app.camara_3d.orbitar(0.4, -0.15);
+        app.camara_3d.panear_pantalla(egui::Vec2::new(24.0, -12.0), rect);
+        app.camara_3d.desplazar_libre(1.0, 0.5, 0.0, 0.016, 1.0);
+        app.camara_3d.aplicar_zoom(1.5);
+        assert!(app.camara_3d.distancia < dist_sup);
+        assert!(app.camara_3d.desplazamiento_libre.norma() > 0.0);
+
+        // Mirar hacia Marte en primera persona sigue proyectando sin NaN/artefactos.
+        let alcance = app.alcance_sistema();
+        let dir_marte = app.cuerpos[idx_marte].posicion.restar(&app.camara_3d.objetivo());
+        app.camara_3d.yaw = dir_marte.y.atan2(dir_marte.x) + std::f64::consts::PI;
+        app.camara_3d.pitch = 0.0;
+        assert!(
+            app.camara_3d.proyectar_punto(app.cuerpos[idx_marte].posicion, rect, alcance).is_some()
+        );
+
+        // Transición Dividida → Solo2D → Solo3D → Dividida preserva cámaras y reloj de rotación.
+        let zoom_2d_inicial = app.camara_2d.zoom;
+        app.modo = ModoVista::Solo2D;
+        app.modo = ModoVista::Solo3D;
+        app.modo = ModoVista::Dividida;
+        assert_eq!(app.camara_2d.zoom, zoom_2d_inicial);
+
+        let ang0 = planetas::angulo_rotacion_rad(86_164.1, app.reloj_rotacion);
+        app.reloj_rotacion += 0.25;
+        let ang1 = planetas::angulo_rotacion_rad(86_164.1, app.reloj_rotacion);
+        assert_ne!(ang0, ang1);
     }
 }
