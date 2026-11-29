@@ -135,6 +135,66 @@
 - `documentacion/cientifico/paralelismo.md` y `documentacion/arquitectura/cluster.md`
 - `README.md` (sección "Paralelismo y cluster")
 
+## G. CUDA / GPU compute (opcional, complementario)
+
+### G1. ¿Sirve para este proyecto?
+
+- **Sí, para N grande.** El cuello de botella es `O(N²)` en `calcular_aceleraciones`.
+  En GPU (CUDA) se puede lanzar un hilo por cuerpo `i` que recorra todos los `j`,
+  logrando speedups de 10x–100x para N ≥ 10⁴.
+- **No sustituye el requisito distribuido.** CUDA es paralelismo en una sola máquina
+  (una GPU). El requisito de clusters sigue necesitando multi-nodo (sección B).
+- **No sirve para WASM/web.** La app web no puede usar CUDA. Mantener la ruta CPU
+  (secuencial + Rayon) como fallback obligatorio.
+- **No cumple por sí solo "computación distribuida".** Sirve como acelerador local,
+  no como cluster.
+
+### G2. Cuándo tiene sentido
+
+- Escenarios con miles/millones de cuerpos (N ≫ 100).
+- Benchmarks de rendimiento (criterion) y experimentos científicos.
+- Si el equipo tiene GPU NVIDIA disponible en Windows/Linux.
+
+Para el Sistema Solar (N≈9) y escenarios educativos (N<100), la GPU pierde por
+overhead de transferencia CPU↔GPU; ahí gana la CPU (e incluso lo secuencial).
+
+### G3. Diseño propuesto (feature opcional)
+
+- [ ] Nueva feature en `codigo/fisica/Cargo.toml`:
+  ```toml
+  [features]
+  cuda = ["dep:cudarc"]   # o bindings propios vía FFI
+  ```
+  Alternativa sin crate externo: kernels `.cu` compilados con `nvcc` y llamados por FFI.
+- [ ] Aislar todo código CUDA en un módulo `codigo/fisica/src/gpu/` (o crate separado
+  `codigo/fisica-cuda`) para no contaminar el motor puro (ADR-0001).
+- [ ] API espejo:
+  - `calcular_aceleraciones_cuda(&[Cuerpo]) -> Vec<Vec3>` (solo con feature `cuda`).
+  - Fallback automático a CPU si no hay GPU o la feature está desactivada.
+- [ ] Kernel: un thread por `i`, bucle sobre `j`, acumulador en registro; reducción
+  final a memoria global. Usar `f64` (doble precisión) para no perder exactitud.
+- [ ] Transferencias: subir posiciones/masas una vez por paso; bajar aceleraciones.
+  Evitar round-trips por cuerpo.
+- [ ] Sincronización y manejo de errores CUDA (sin `unwrap`/`panic` en librería).
+
+### G4. Riesgos y costes
+
+- [ ] Requiere GPU NVIDIA + CUDA toolkit + drivers (no funciona en Mac ni en muchas
+  laptops; en Windows exige instalación extra).
+- [ ] Complicación de CI: runners sin GPU; los tests CUDA deben quedar `#[ignore]` o
+  behind feature y correr solo en máquinas con GPU.
+- [ ] Portabilidad: rompe la promesa "compila y testea solo" si se hace obligatorio.
+  Por eso debe ser **feature opcional**, nunca dependencia por defecto.
+- [ ] Determinismo: el orden de suma en GPU difiere del CPU; los tests deben usar
+  tolerancias (no igualdad exacta).
+
+### G5. Orden recomendado
+
+1. Primero **A2** (CPU con Rayon o `std::thread`) — portable, sin toolchain extra.
+2. Luego **B** (cluster TCP) — cumple el requisito distribuido.
+3. CUDA (**G**) solo si queda tiempo y hay GPU disponible; es "nice to have", no
+   requisito.
+
 ## F. Notas para quien lo implemente
 
 - Empezar por **A2** (paralelismo de fuerzas) porque es el cuello de botella `O(N²)`
@@ -142,3 +202,4 @@
 - No intentar distribuir antes de tener paralelismo local estable y medido.
 - Validar siempre contra la versión secuencial (fuente de verdad) antes de aceptar
   resultados paralelos/distribuidos.
+- CUDA es opcional: no bloquear el resto del trabajo por falta de GPU.
