@@ -4,7 +4,9 @@
 //! * RK4 clásico — comparación didáctica estilo `Ex_Integrators` de GMAT
 
 use crate::cuerpo::Cuerpo;
-use crate::fuerzas::{ModeloFuerzas, calcular_aceleraciones_modelo};
+use crate::fuerzas::{
+    ModeloFuerzas, calcular_aceleraciones_modelo, calcular_aceleraciones_modelo_paralelo,
+};
 use crate::vector::Vec3;
 
 /// Selector de integrador (UI / escenarios).
@@ -38,6 +40,29 @@ pub fn paso_con_modelo(cuerpos: &mut [Cuerpo], dt: f64, modelo: &ModeloFuerzas) 
         cuerpos[i].posicion += cuerpos[i].velocidad * dt + aceleraciones[i] * (0.5 * dt * dt);
     }
     let nuevas = calcular_aceleraciones_modelo(cuerpos, modelo);
+    for i in 0..n {
+        cuerpos[i].velocidad += (aceleraciones[i] + nuevas[i]) * (0.5 * dt);
+    }
+}
+
+/// Un paso de Velocity Verlet (Newton puro) evaluando fuerzas en paralelo si está activa
+/// la feature `paralelo`.
+pub fn paso_velocity_verlet_paralelo(cuerpos: &mut [Cuerpo], dt: f64) {
+    paso_con_modelo_paralelo(cuerpos, dt, &ModeloFuerzas::solo_newton());
+}
+
+/// Un paso con el modelo de fuerzas e integrador Verlet evaluando fuerzas en paralelo.
+///
+/// Solo paraleliza la evaluación de aceleraciones; el estado se actualiza sin mutación
+/// compartida concurrente.
+pub fn paso_con_modelo_paralelo(cuerpos: &mut [Cuerpo], dt: f64, modelo: &ModeloFuerzas) {
+    assert!(dt > 0.0, "el paso dt debe ser positivo");
+    let n = cuerpos.len();
+    let aceleraciones = calcular_aceleraciones_modelo_paralelo(cuerpos, modelo);
+    for i in 0..n {
+        cuerpos[i].posicion += cuerpos[i].velocidad * dt + aceleraciones[i] * (0.5 * dt * dt);
+    }
+    let nuevas = calcular_aceleraciones_modelo_paralelo(cuerpos, modelo);
     for i in 0..n {
         cuerpos[i].velocidad += (aceleraciones[i] + nuevas[i]) * (0.5 * dt);
     }

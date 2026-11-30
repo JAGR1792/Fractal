@@ -10,6 +10,10 @@ publish = false
 name = "fractal-local"
 path = "src/main.rs"
 
+[features]
+default = []
+paralelo = ["fractal-fisica/paralelo"]
+
 [dependencies]
 eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow"] }
 egui = "0.31"

@@ -1,0 +1,24 @@
+[package]
+name = "fractal-cluster"
+version = "0.1.0"
+edition = "2024"
+description = "Cluster multi-proceso por TCP para simulaciones N-cuerpos distribuidas de Fractal"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+paralelo = ["fractal-fisica/paralelo"]
+
+[lib]
+name = "fractal_cluster"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fractal-cluster"
+path = "src/main.rs"
+
+[dependencies]
+fractal-fisica = { path = "../../codigo/fisica" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

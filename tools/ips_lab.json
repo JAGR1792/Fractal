@@ -1,0 +1,7 @@
+{
+  "A": "192.168.56.102",
+  "B": "192.168.56.101",
+  "host_coordinador": "192.168.56.1",
+  "puerto": 7878,
+  "nota": "IPs host-only (VirtualBox). lab-A=192.168.56.102, lab-B=192.168.56.101. Credenciales SSH via FRACTAL_LAB_USER / FRACTAL_LAB_PASSWORD o tools/lab_secrets.env (gitignored)."
+}

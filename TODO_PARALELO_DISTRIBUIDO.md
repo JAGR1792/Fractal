@@ -1,26 +1,22 @@
 # TODO — Computación paralela y distribuida (requisito obligatorio)
 
-> **Estado actual (verificado):** Fractal **no** implementa paralelismo ni distribución.
-> Todo el motor físico (`codigo/fisica`), el renderizado (`codigo/renderizado`) y la app
-> de escritorio (`aplicaciones/local`) corren **secuencialmente en un solo proceso/hilo**.
-> Este documento deja por escrito qué falta para cumplir el requisito y el orden sugerido
-> para implementarlo más adelante.
+> **Estado actual (implementado y verificado):**
+> - **Paralelismo local (`paralelo`):** `codigo/fisica`, `codigo/renderizado` y `aplicaciones/local` implementan paralelismo multi-hilo opcional con `rayon` (`--features paralelo`) manteniendo compatibilidad por defecto/WASM y determinismo numérico. `aplicaciones/local` ejecuta los subpasos de física en un hilo de fondo (`motor_hilo.rs`).
+> - **Distribuido multi-proceso (`aplicaciones/cluster`):** `fractal-cluster` ejecuta simulaciones N-cuerpos distribuidas entre `P` procesos por TCP con Velocity Verlet en dos fases y exportación CSV/JSON.
+> - **Opcional futuro:** La sección **G (CUDA / GPU compute)** queda sin implementar como mejora opcional futura (ver G5).
 
-## 0. Resumen del hueco
+## 0. Resumen del alcance cubierto
 
-- **Hilos/paralelismo:** `calcular_aceleraciones` en `codigo/fisica/src/gravedad.rs` es
-  un doble bucle `O(N²)` secuencial. No hay `rayon`, `std::thread`, SIMD ni GPU compute.
-- **Distribuido/clusters:** no existe ningún crate, binario ni protocolo para repartir
-  cuerpos entre nodos. La app local y la web asumen un único proceso.
-- **Benchmarks:** `codigo/fisica/benches/rendimiento.rs` (criterion) mide secuencial, pero
-  no compara contra una versión paralela.
+- **Hilos/paralelismo:** `calcular_aceleraciones_paralelo` (`gravedad.rs`), `calcular_aceleraciones_modelo_paralelo` (`fuerzas.rs`), `paso_con_modelo_paralelo` (`integrador.rs`), `resolver_colisiones_paralelo` (`colision.rs`), `filtrar_visibles_paralelo` / `interpolar_posiciones_paralelo` (`codigo/renderizado`), e hilo de fondo `MotorHilo` (`aplicaciones/local`).
+- **Distribuido/clusters:** crate `aplicaciones/cluster` (`fractal-cluster`) con coordinador + trabajadores TCP, particionado contiguo y equivalencia exacta contra `fractal-fisica`.
+- **Benchmarks:** `codigo/fisica/benches/rendimiento.rs` compara secuencial vs paralelo para `N = 10, 100, 1000, 5000` (resultados en `documentacion/cientifico/paralelismo.md`).
 
 ## A. Paralelismo local (hilos) — prioridad alta
 
 ### A1. Diseño de API sin romper el motor puro
 
-- [ ] Mantener `fractal-fisica` sin dependencias obligatorias nuevas (ADR-0001).
-- [ ] Añadir una **feature opcional** `paralelo` en `codigo/fisica/Cargo.toml`:
+- [x] Mantener `fractal-fisica` sin dependencias obligatorias nuevas (ADR-0001).
+- [x] Añadir una **feature opcional** `paralelo` en `codigo/fisica/Cargo.toml`:
   ```toml
   [features]
   default = []
@@ -28,112 +24,96 @@
   [dependencies]
   rayon = { version = "1", optional = true }
   ```
-- [ ] Exponer dos entry points explícitos:
+- [x] Exponer dos entry points explícitos:
   - `calcular_aceleraciones(&[Cuerpo])` (secuencial, comportamiento actual, siempre disponible)
-  - `calcular_aceleraciones_paralelo(&[Cuerpo])` (solo con feature `paralelo`)
-- [ ] Decidir política de fallback: si la feature está desactivada, el paralelo delega al
+  - `calcular_aceleraciones_paralelo(&[Cuerpo])` (paralela con feature `paralelo`)
+- [x] Decidir política de fallback: si la feature está desactivada, el paralelo delega al
   secuencial.
 
 ### A2. Paralelizar el cálculo de fuerzas
 
-- [ ] En `codigo/fisica/src/gravedad.rs`, paralelizar el bucle externo con `rayon`:
-  `cuerpos.par_iter().enumerate().map(|(i, ci)| ...).collect()`.
-- [ ] O, si se quiere evitar `rayon` por la regla "sin frameworks", implementar un pool
-  de `std::thread` con chunks por núcleo y barrera de unión.
-- [ ] Garantizar **determinismo numérico**: la suma de contribuciones debe hacerse en un
-  orden fijo (p. ej. acumulador por cuerpo ordenado por índice) para que los tests de
-  energía/momentum sigan pasando con tolerancia.
-- [ ] Añadir tests de equivalencia secuencial vs paralelo con tolerancia `1e-9` en
+- [x] En `codigo/fisica/src/gravedad.rs`, paralelizar el bucle externo con `rayon`:
+  `(0..cuerpos.len()).into_par_iter().map(|i| aceleracion_cuerpo(cuerpos, i)).collect()`.
+- [x] Alternativa evaluada: se optó por `rayon` como dependencia opcional tras la feature `paralelo` (evitando pool manual con `std::thread` y preservando `default = []` sin dependencias extra).
+- [x] Garantizar **determinismo numérico**: la suma de contribuciones se realiza en orden
+  fijo (`j = 0..N`) dentro de `aceleracion_cuerpo` para que los tests de energía/momentum
+  pasen exactamente.
+- [x] Añadir tests de equivalencia secuencial vs paralelo con tolerancia `1e-9` en
   `aceleraciones` y energía total.
 
 ### A3. Paralelizar el resto del pipeline
 
-- [ ] `codigo/fisica/src/colision.rs`: detección de colisiones y fragmentación en paralelo
-  (cuidado con mutación concurrente de la lista de cuerpos; usar índices y luego aplicar).
-- [ ] `codigo/fisica/src/integrador.rs`: si se añade integrador paralelo, paralelizar
-  solo la evaluación de fuerzas, no el estado compartido.
-- [ ] `codigo/renderizado` (culling/interpolación): paralelizar `par_iter` sobre vértices
-  o entidades visibles; mantener compatibilidad WASM (rayon no compila a WASM sin
-  `wasm-bindgen-rayon`; documentar).
-- [ ] App local: mover el subpaso de física a un hilo de fondo (egui `update` no se
-  bloquea) manteniendo el presupuesto `PRESUPUESTO_FISICA_FRAME`.
+- [x] `codigo/fisica/src/colision.rs`: detección de colisiones en paralelo (`detectar_pares_colision_paralelo` y `resolver_colisiones_paralelo`) ordenando los pares antes de mutar secuencialmente.
+- [x] `codigo/fisica/src/integrador.rs`: `paso_velocity_verlet_paralelo` y `paso_con_modelo_paralelo` paralelizan la evaluación de fuerzas sin estado compartido mutable.
+- [x] `codigo/renderizado` (`culling.rs` / `interpolador.rs`): `filtrar_visibles_paralelo` e `interpolar_posiciones_paralelo` con feature opcional `paralelo`; compatibilidad WASM documentada en `lib.rs`.
+- [x] App local: subpasos de física desacoplados a hilo de fondo (`aplicaciones/local/src/motor_hilo.rs`) manteniendo `PRESUPUESTO_FISICA_FRAME`.
 
 ### A4. Medición y validación
 
-- [ ] Extender `codigo/fisica/benches/rendimiento.rs` con variantes `_paralelo` y tabla
-  de speedup vs N (10, 100, 1000, 5000 cuerpos).
-- [ ] Documentar en `documentacion/cientifico/` los resultados (speedup, eficiencia,
+- [x] Extender `codigo/fisica/benches/rendimiento.rs` con variantes `_paralelo` (`secuencial` vs `paralelo`) para N = 10, 100, 1000, 5000 cuerpos.
+- [x] Documentar en `documentacion/cientifico/paralelismo.md` los resultados (speedup, eficiencia,
   punto de cruce donde paralelo gana al secuencial).
-- [ ] Añadir CI opcional que compile con `--features paralelo`.
+- [x] Añadir CI que compile y testee por defecto y con `--all-features` (`.github/workflows/ci.yml`).
 
 ## B. Distribuido (clusters) — prioridad media
 
 ### B1. Alcance mínimo viable
 
-- [ ] Definir un **MVP de cluster local**: varios procesos en la misma máquina (o VMs)
-  simulando nodos, comunicándose por TCP o MPI.
-- [ ] Crear un nuevo crate/binario, p. ej. `aplicaciones/cluster` o `codigo/distribuido`,
-  que **no** toque el motor puro: reutiliza `fractal-fisica` como biblioteca.
-- [ ] Elegir mecanismo de comunicación:
-  - Opción simple: sockets TCP + `serde`/`bincode`.
-  - Opción estándar: crate `mpi` (requiere OpenMPI instalado; peor en Windows).
-  - Recomendación para Windows: TCP + bincode, más portable.
+- [x] Definir un **MVP de cluster local**: varios procesos en la misma máquina (o VMs)
+  comunicándose por TCP (`aplicaciones/cluster`).
+- [x] Crear un nuevo crate/binario (`aplicaciones/cluster` / `fractal-cluster`) que **no**
+  toca el motor puro: reutiliza `fractal-fisica` como biblioteca.
+- [x] Elegir mecanismo de comunicación:
+  - Elegido: sockets TCP con framing `u32` + `serde_json` (100% portable en Windows/Linux sin OpenMPI/MS-MPI).
 
 ### B2. Algoritmo distribuido
 
-- [ ] Particionar cuerpos por rango de índices entre `P` nodos (bloque contiguo).
-- [ ] Cada nodo calcula fuerzas **locales** (interacciones dentro de su partición) y
-  fuerzas **remotas** (su partición vs las demás).
-- [ ] Protocolo por paso:
-  1. All-gather de posiciones (o broadcast desde un coordinador).
-  2. Cada nodo calcula aceleraciones de su partición.
-  3. (Opcional) reducción para métricas globales (energía, momento).
-  4. Cada nodo integra su partición y reporta estado.
-- [ ] Coordinador (rank 0) ensambla el estado global y lo guarda/exporta (JSON/CSV).
-- [ ] Tolerancia a fallos básica: timeout + reintento o abortar con error claro.
+- [x] Particionar cuerpos por rango de índices entre `P` nodos (`particionar_rango`, bloque contiguo).
+- [x] Cada nodo calcula fuerzas locales y remotas de su partición mediante `calcular_aceleraciones_rango`.
+- [x] Protocolo por paso (Velocity Verlet en 2 fases):
+  1. Coordinador difunde estado global (`FasePosiciones`).
+  2. Cada nodo calcula `a0`, integra posiciones locales y responde `PosicionesParciales`.
+  3. Coordinador difunde posiciones actualizadas (`FaseVelocidades`); cada nodo calcula `a1`, integra velocidades y responde `CuerposParciales`.
+- [x] Coordinador (rank 0) ensambla el estado global y lo exporta en JSON/CSV.
+- [x] Tolerancia a fallos básica: timeouts configurables en socket y sondeo de aceptación con error claro.
 
 ### B3. Interfaz y operación
 
-- [ ] CLI con parámetros: `--nodos`, `--escenario`, `--pasos`, `--dt`, `--salida`.
-- [ ] Documentar cómo lanzar en Windows (PowerShell) y Linux (bash), y cómo simular
-  cluster con procesos locales.
-- [ ] Exportar trayectorias compatibles con el formato de `datos/escenarios` o un CSV
-  documentado para análisis posterior.
+- [x] CLI con parámetros: `--nodos`, `--escenario`, `--pasos`, `--dt`, `--salida` (además de `--generar-n`, `--modo`, `--puerto`, `--coordinador`, `--timeout-s`).
+- [x] Documentar cómo lanzar en Windows (PowerShell) y Linux (bash) en `documentacion/arquitectura/cluster.md`.
+- [x] Exportar trayectorias en CSV y en JSON compatible con `datos/escenarios`.
 
 ### B4. Validación distribuida
 
-- [ ] Test: resultado de N pasos en 1 nodo == resultado en P nodos (dentro de tolerancia
-  por orden de suma).
-- [ ] Test de escalabilidad: medir tiempo vs P y reportar eficiencia paralela.
-- [ ] Documentar limitaciones (overhead de comunicación, tamaño mínimo de problema).
+- [x] Test: resultado de N pasos en 1 nodo == resultado en P nodos y secuencial (tolerancia `1e-9`).
+- [x] Test de escalabilidad (`escalabilidad_y_exportacion_csv_json`): mide tiempo vs P = 1, 2, 4 y exporta CSV/JSON.
+- [x] Documentar limitaciones (overhead de comunicación TCP, tamaño mínimo de problema) en `documentacion/arquitectura/cluster.md`.
 
 ## C. Restricciones y compatibilidad
 
-- [ ] No romper `cargo test` sin features ni en WASM.
-- [ ] Mantener nombres/comentarios en español (ADR-0004).
-- [ ] Mantener unidades SI (ADR-0003).
-- [ ] Evitar `unwrap()`/`panic!` en bibliotecas; propagar `Result`.
-- [ ] En Windows: preferir dependencias que compilen sin toolchains extra (evitar MPI
-  nativo si no es imprescindible).
+- [x] No romper `cargo test` sin features ni en WASM.
+- [x] Mantener nombres/comentarios en español (ADR-0004).
+- [x] Mantener unidades SI (ADR-0003).
+- [x] Evitar `unwrap()`/`panic!` en bibliotecas; propagar `Result`.
+- [x] En Windows: compila sin toolchains externos (sin MPI nativo obligatorio).
 
 ## D. Criterios de aceptación (definition of done)
 
-- [ ] Existe al menos una versión paralela del cálculo de fuerzas con tests de
-  equivalencia y benchmark de speedup.
-- [ ] Existe al menos un modo distribuido (multi-proceso) documentado y reproducible en
-  Windows y Linux.
-- [ ] `cargo test --workspace` y `cargo test --workspace --features paralelo` pasan.
-- [ ] Documentación actualizada (`README.md` + `documentacion/`).
+- [x] Existe versión paralela del cálculo de fuerzas con tests de equivalencia y benchmark de speedup.
+- [x] Existe modo distribuido (multi-proceso TCP) documentado y reproducible en Windows y Linux.
+- [x] `cargo test --workspace` y `cargo test --workspace --all-features` pasan.
+- [x] Documentación actualizada (`README.md` + `documentacion/`).
 
-## E. Archivos sugeridos a tocar/crear
+## E. Archivos creados/modificados
 
-- `codigo/fisica/Cargo.toml` (feature `paralelo`)
-- `codigo/fisica/src/gravedad.rs` (versión paralela)
-- `codigo/fisica/benches/rendimiento.rs` (benchmarks comparativos)
-- `codigo/renderizado/src/*.rs` (culling paralelo)
-- `aplicaciones/cluster/` o `codigo/distribuido/` (nuevo)
-- `documentacion/cientifico/paralelismo.md` y `documentacion/arquitectura/cluster.md`
-- `README.md` (sección "Paralelismo y cluster")
+- [x] `codigo/fisica/Cargo.toml` (feature `paralelo`)
+- [x] `codigo/fisica/src/gravedad.rs`, `fuerzas.rs`, `integrador.rs`, `colision.rs`, `lib.rs`
+- [x] `codigo/fisica/benches/rendimiento.rs` (benchmarks comparativos)
+- [x] `codigo/renderizado/Cargo.toml` y `codigo/renderizado/src/*.rs` (culling e interpolación paralelos)
+- [x] `aplicaciones/local/src/motor_hilo.rs` y `main.rs` (hilo de fondo)
+- [x] `aplicaciones/cluster/` (nuevo crate multi-proceso TCP)
+- [x] `documentacion/cientifico/paralelismo.md` y `documentacion/arquitectura/cluster.md`
+- [x] `README.md` (sección "Paralelismo y cluster")
 
 ## G. CUDA / GPU compute (opcional, complementario)
 

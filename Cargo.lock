@@ -1234,10 +1234,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fractal-cluster"
+version = "0.1.0"
+dependencies = [
+ "fractal-fisica",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fractal-fisica"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "rayon",
  "serde",
 ]
 
@@ -1257,6 +1267,7 @@ dependencies = [
 name = "fractal-renderizado"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "serde",
 ]
 

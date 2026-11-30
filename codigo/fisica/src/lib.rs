@@ -28,14 +28,22 @@ pub mod vector;
 
 /// Re-exportaciones convenientes para uso común.
 pub mod prelude {
-    pub use crate::colision::{enfriar_y_purgar, radio_desde_masa, resolver_colisiones};
+    pub use crate::colision::{
+        detectar_pares_colision_paralelo, enfriar_y_purgar, radio_desde_masa, resolver_colisiones,
+        resolver_colisiones_paralelo,
+    };
     pub use crate::constantes::*;
     pub use crate::cuerpo::Cuerpo;
     pub use crate::estado::{Estado, simular};
-    pub use crate::fuerzas::{ModeloFuerzas, calcular_aceleraciones_modelo};
-    pub use crate::gravedad::calcular_aceleraciones;
+    pub use crate::fuerzas::{
+        ModeloFuerzas, calcular_aceleraciones_modelo, calcular_aceleraciones_modelo_paralelo,
+    };
+    pub use crate::gravedad::{
+        calcular_aceleraciones, calcular_aceleraciones_paralelo, calcular_aceleraciones_rango,
+    };
     pub use crate::integrador::{
-        Integrador, paso, paso_con_modelo, paso_rk4, paso_velocity_verlet,
+        Integrador, paso, paso_con_modelo, paso_con_modelo_paralelo, paso_rk4,
+        paso_velocity_verlet, paso_velocity_verlet_paralelo,
     };
     pub use crate::maniobra::{EjeBurn, Hohmann, burn_impulsivo_vnb, target_apoapsis_dv};
     pub use crate::metricas::{Diagnostico, diagnosticar, energia_total, momento_total};

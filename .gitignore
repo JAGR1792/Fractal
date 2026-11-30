@@ -7,3 +7,7 @@ dist/
 .DS_Store
 # Previews generados por tests de texturas
 aplicaciones/local/texturas/_preview_*.png
+# Credenciales locales de VMs de laboratorio (ver tools/lab_secrets.env.example)
+tools/lab_secrets.env
+tools/__pycache__/
+__pycache__/

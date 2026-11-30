@@ -6,7 +6,7 @@
 
 use crate::constantes::{G, J2_TIERRA, MASA_TIERRA, RADIO_TIERRA};
 use crate::cuerpo::Cuerpo;
-use crate::gravedad::calcular_aceleraciones;
+use crate::gravedad::{calcular_aceleraciones, calcular_aceleraciones_paralelo};
 use crate::vector::Vec3;
 
 /// Capas de fuerza activables (inspirado en `Ex_ForceModels` de GMAT).
@@ -102,6 +102,55 @@ pub fn calcular_aceleraciones_modelo(cuerpos: &[Cuerpo], modelo: &ModeloFuerzas)
             }
             let r_rel = cuerpos[i].posicion.restar(&primario.posicion);
             a[i] += aceleracion_j2(r_rel, mu, req, j2);
+        }
+    }
+
+    a
+}
+
+/// Aceleraciones con el modelo de fuerzas activo, evaluando Newton y J₂ en paralelo
+/// cuando la feature `paralelo` está habilitada.
+pub fn calcular_aceleraciones_modelo_paralelo(
+    cuerpos: &[Cuerpo],
+    modelo: &ModeloFuerzas,
+) -> Vec<Vec3> {
+    let n = cuerpos.len();
+    let mut a = if modelo.newton {
+        calcular_aceleraciones_paralelo(cuerpos)
+    } else {
+        vec![Vec3::cero(); n]
+    };
+
+    if modelo.j2
+        && let Some(ip) = indice_primario(cuerpos, modelo)
+    {
+        let primario = &cuerpos[ip];
+        let mu = G * primario.masa;
+        let (req, j2) = if primario.masa > MASA_TIERRA * 0.5 && primario.masa < MASA_TIERRA * 2.0 {
+            (RADIO_TIERRA, J2_TIERRA)
+        } else {
+            (primario.radio.max(1.0), J2_TIERRA)
+        };
+        #[cfg(feature = "paralelo")]
+        {
+            use rayon::prelude::*;
+            let pos_p = primario.posicion;
+            a.par_iter_mut().enumerate().for_each(|(i, ai)| {
+                if i != ip {
+                    let r_rel = cuerpos[i].posicion.restar(&pos_p);
+                    *ai += aceleracion_j2(r_rel, mu, req, j2);
+                }
+            });
+        }
+        #[cfg(not(feature = "paralelo"))]
+        {
+            for i in 0..n {
+                if i == ip {
+                    continue;
+                }
+                let r_rel = cuerpos[i].posicion.restar(&primario.posicion);
+                a[i] += aceleracion_j2(r_rel, mu, req, j2);
+            }
         }
     }
 

@@ -88,7 +88,8 @@ pub fn ui_panel_mision(
     cuerpos: &mut [Cuerpo],
     seleccionado: Option<usize>,
     dt: f64,
-) {
+) -> bool {
+    let mut mutado = false;
     ui.heading("Misión");
     ui.label("Burns VNB · Hohmann · targeting · fuerzas (GMAT-lite).");
     ui.separator();
@@ -143,6 +144,7 @@ pub fn ui_panel_mision(
                 Ok(()) => {
                     estado.ultimo_mensaje =
                         format!("Burn {:.1} m/s en {:?}", estado.dv_burn, estado.eje);
+                    mutado = true;
                 }
                 Err(e) => estado.ultimo_mensaje = e,
             }
@@ -163,6 +165,7 @@ pub fn ui_panel_mision(
                             h.dv2,
                             h.tiempo_vuelo / 60.0
                         );
+                        mutado = true;
                     }
                     Err(e) => estado.ultimo_mensaje = e,
                 },
@@ -178,7 +181,10 @@ pub fn ui_panel_mision(
             let v_now = vel_rel.norma();
             let dv = v_circ - v_now;
             match burn_impulsivo_vnb(cuerpos, iv, ip, EjeBurn::Velocity, dv) {
-                Ok(()) => estado.ultimo_mensaje = format!("Circularizar Δv={dv:.1} m/s"),
+                Ok(()) => {
+                    estado.ultimo_mensaje = format!("Circularizar Δv={dv:.1} m/s");
+                    mutado = true;
+                }
                 Err(e) => estado.ultimo_mensaje = e,
             }
         }
@@ -218,6 +224,7 @@ pub fn ui_panel_mision(
         ui.separator();
         ui.colored_label(Color32::from_rgb(160, 220, 180), &estado.ultimo_mensaje);
     }
+    mutado
 }
 
 /// Mini-mapa de ground track (equirectangular).

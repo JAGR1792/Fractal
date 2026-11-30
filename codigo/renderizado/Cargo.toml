@@ -5,8 +5,13 @@ edition = "2024"
 description = "Interpolación y culling en Rust para Fractal ULTRA — compila a nativo (tests) y a WASM (navegador)"
 license = "MIT"
 
+[features]
+default = []
+paralelo = ["dep:rayon"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+rayon = { version = "1", optional = true }
 
 [lib]
 crate-type = ["cdylib", "rlib"]

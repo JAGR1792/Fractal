@@ -9,6 +9,7 @@ mod escenario;
 mod estelas;
 mod fondo;
 mod mision;
+mod motor_hilo;
 mod planetas;
 mod texturas;
 mod vista;
@@ -22,6 +23,7 @@ use escenario::{
 use estelas::RegistroEstelas;
 use fractal_fisica::prelude::*;
 use mision::EstadoMision;
+use motor_hilo::{MotorHilo, PedidoPaso};
 use planetas::{
     datos_planeta, periodo_orbital_logaritmico, propiedades_cuerpo, radio_pantalla_planeta,
     rango_radios_reales,
@@ -78,6 +80,8 @@ struct AppFractal {
     mision: EstadoMision,
     ultimo_error: Option<String>,
     arrastre_activo: Option<DestinoEntrada>,
+    motor_hilo: MotorHilo,
+    generacion_fisica: u64,
 }
 
 impl AppFractal {
@@ -137,6 +141,8 @@ impl AppFractal {
             mision: EstadoMision::default(),
             ultimo_error: None,
             arrastre_activo: None,
+            motor_hilo: MotorHilo::nuevo(),
+            generacion_fisica: 1,
         };
         app.configurar_tras_carga(periodica);
         app
@@ -201,7 +207,79 @@ impl AppFractal {
         self.texturas.limpiar_esferas();
         self.camara_3d.reset((span_ini * 1.4).max(1.0));
         self.camara_2d.reset();
+        self.invalidar_fisica_fondo();
         self.configurar_tras_carga(periodica);
+    }
+
+    fn invalidar_fisica_fondo(&mut self) {
+        self.generacion_fisica = self.generacion_fisica.wrapping_add(1);
+        self.motor_hilo.invalidar_en_vuelo();
+    }
+
+    fn recoger_fisica_fondo(&mut self) {
+        while let Some(res) = self.motor_hilo.recibir() {
+            if res.generacion != self.generacion_fisica {
+                continue;
+            }
+            self.cuerpos = res.cuerpos;
+            self.tiempo += res.tiempo_delta;
+            if res.hubo_colision {
+                self.seleccionado = None;
+                self.camara_3d.seguir_seleccion = false;
+            }
+            for muestra in res.muestras {
+                self.estelas.registrar_paso(
+                    &muestra.cuerpos,
+                    muestra.cm,
+                    &muestra.escapados,
+                    res.max_estela,
+                    res.alcance_ref,
+                );
+            }
+            if let Some(i) = self.seleccionado
+                && i >= self.cuerpos.len()
+            {
+                self.seleccionado = None;
+            }
+            self.mision.registrar_track(&self.cuerpos, self.seleccionado, self.tiempo);
+            self.actualizar_span_suave();
+        }
+    }
+
+    fn avanzar_en_fondo(&mut self, pasos: usize) {
+        if !self.dt.is_finite() || self.dt <= 0.0 || pasos == 0 {
+            return;
+        }
+        if !self.fisica_real && self.trayectoria.is_some() {
+            self.avanzar(pasos);
+            return;
+        }
+        self.recoger_fisica_fondo();
+        if self.pausado || self.motor_hilo.en_vuelo() {
+            return;
+        }
+        if self.cuerpos.is_empty() {
+            self.tiempo += (pasos as f64) * self.dt;
+            return;
+        }
+        let vmax = self.cuerpos.iter().map(|c| c.velocidad.norma()).fold(0.0_f64, f64::max);
+        let dt = if vmax > 5.0e4 { self.dt * (5.0e4 / vmax).clamp(0.02, 1.0) } else { self.dt };
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let max_estela = if self.modo_presentacion { 4200 } else { 2400 };
+        let alcance_ref = self.alcance_sistema();
+        let _ = self.motor_hilo.enviar(PedidoPaso {
+            generacion: self.generacion_fisica,
+            cuerpos: self.cuerpos.clone(),
+            dt,
+            pasos,
+            modelo: self.mision.modelo,
+            integrador: self.mision.integrador,
+            presupuesto: PRESUPUESTO_FISICA_FRAME,
+            max_estela,
+            alcance_ref,
+        });
     }
 
     fn reiniciar(&mut self) {
@@ -470,7 +548,7 @@ impl eframe::App for AppFractal {
             let vmax = self.cuerpos.iter().map(|c| c.velocidad.norma()).fold(0.0_f64, f64::max);
             let tope = if vmax > 5.0e4 { 12 } else { 64 };
             let subpasos = ((8.0 * self.velocidad).round() as usize).clamp(1, tope);
-            self.avanzar(subpasos);
+            self.avanzar_en_fondo(subpasos);
             self.reloj_rotacion += dt_pared * (self.velocidad as f64);
             if self.camara_3d.orbitar_auto && self.modo != ModoVista::Solo2D {
                 self.camara_3d.orbitar(0.004 * (self.velocidad as f64).clamp(0.2, 2.0), 0.0);
@@ -659,13 +737,15 @@ impl AppFractal {
     fn panel_derecho(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("sandbox").default_width(290.0).resizable(true).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                mision::ui_panel_mision(
+                if mision::ui_panel_mision(
                     ui,
                     &mut self.mision,
                     &mut self.cuerpos,
                     self.seleccionado,
                     self.dt,
-                );
+                ) {
+                    self.invalidar_fisica_fondo();
+                }
                 ui.separator();
                 ui.heading("Cuerpos y Sandbox");
                 let nombres: Vec<String> = self.cuerpos.iter().map(|c| c.nombre.clone()).collect();
@@ -746,11 +826,13 @@ impl AppFractal {
             }
         });
 
+        let mut mutado = false;
         let c = &mut self.cuerpos[idx];
         let mut log_masa = c.masa.max(1.0).log10() as f32;
         ui.label("Masa (log₁₀ kg)");
         if ui.add(egui::Slider::new(&mut log_masa, 18.0..=31.0)).changed() {
             c.masa = 10f64.powf(log_masa as f64).max(1.0);
+            mutado = true;
         }
         ui.monospace(format!("m = {:.4e} kg", c.masa));
 
@@ -760,18 +842,24 @@ impl AppFractal {
         {
             ui.horizontal(|ui| {
                 ui.label(lbl);
-                ui.add(egui::DragValue::new(comp).speed(vel_speed));
+                if ui.add(egui::DragValue::new(comp).speed(vel_speed)).changed() {
+                    mutado = true;
+                }
             });
         }
         ui.horizontal(|ui| {
             if ui.button("v = 0").clicked() {
                 c.velocidad = Vec3::cero();
+                mutado = true;
             }
             if ui.button("Deseleccionar").clicked() {
                 self.seleccionado = None;
                 self.camara_3d.seguir_seleccion = false;
             }
         });
+        if mutado {
+            self.invalidar_fisica_fondo();
+        }
     }
 
     fn manejar_entrada_puntero(

@@ -67,28 +67,68 @@ struct ParametrosEscombros<'a> {
     etiqueta: &'a str,
 }
 
+fn par_colisiona(ci: &Cuerpo, cj: &Cuerpo) -> bool {
+    if ci.es_escombro() && cj.es_escombro() {
+        return false;
+    }
+    if (ci.es_escombro() && ci.calor > 0.92 && !es_estrella(cj))
+        || (cj.es_escombro() && cj.calor > 0.92 && !es_estrella(ci))
+    {
+        return false;
+    }
+    let d = ci.posicion.distancia(&cj.posicion);
+    let limite = ci.radio + cj.radio;
+    d.is_finite() && limite.is_finite() && limite > 0.0 && d < limite
+}
+
 fn detectar_par_colision(cuerpos: &[Cuerpo]) -> Option<(usize, usize)> {
     let n = cuerpos.len();
     for i in 0..n {
         for j in (i + 1)..n {
-            let ci = &cuerpos[i];
-            let cj = &cuerpos[j];
-            if ci.es_escombro() && cj.es_escombro() {
-                continue;
-            }
-            if (ci.es_escombro() && ci.calor > 0.92 && !es_estrella(cj))
-                || (cj.es_escombro() && cj.calor > 0.92 && !es_estrella(ci))
-            {
-                continue;
-            }
-            let d = ci.posicion.distancia(&cj.posicion);
-            let limite = ci.radio + cj.radio;
-            if d.is_finite() && limite.is_finite() && limite > 0.0 && d < limite {
+            if par_colisiona(&cuerpos[i], &cuerpos[j]) {
                 return Some((i, j));
             }
         }
     }
     None
+}
+
+/// Detecta todos los pares de cuerpos solapados en paralelo cuando la feature `paralelo`
+/// está habilitada.
+///
+/// Devuelve los índices `(i, j)` con `i < j` ordenados lexicográficamente para garantizar
+/// determinismo frente al orden de planificación de hilos.
+pub fn detectar_pares_colision_paralelo(cuerpos: &[Cuerpo]) -> Vec<(usize, usize)> {
+    let n = cuerpos.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    #[cfg(feature = "paralelo")]
+    {
+        use rayon::prelude::*;
+        let mut pares: Vec<(usize, usize)> = (0..n)
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                ((i + 1)..n)
+                    .filter(move |&j| par_colisiona(&cuerpos[i], &cuerpos[j]))
+                    .map(move |j| (i, j))
+            })
+            .collect();
+        pares.sort_unstable();
+        pares
+    }
+    #[cfg(not(feature = "paralelo"))]
+    {
+        let mut pares = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if par_colisiona(&cuerpos[i], &cuerpos[j]) {
+                    pares.push((i, j));
+                }
+            }
+        }
+        pares
+    }
 }
 
 /// Detecta pares solapados y resuelve absorción estelar o fragmentación planetaria.
@@ -101,7 +141,23 @@ pub fn resolver_colisiones(cuerpos: &mut Vec<Cuerpo>) -> usize {
     let Some((i, j)) = detectar_par_colision(cuerpos) else {
         return 0;
     };
+    aplicar_colision_par(cuerpos, i, j)
+}
 
+/// Variante que paraleliza la fase de detección de colisiones (`detectar_pares_colision_paralelo`)
+/// antes de aplicar la resolución sin mutación concurrente compartida.
+pub fn resolver_colisiones_paralelo(cuerpos: &mut Vec<Cuerpo>) -> usize {
+    if cuerpos.len() < 2 {
+        return 0;
+    }
+    let pares = detectar_pares_colision_paralelo(cuerpos);
+    let Some(&(i, j)) = pares.first() else {
+        return 0;
+    };
+    aplicar_colision_par(cuerpos, i, j)
+}
+
+fn aplicar_colision_par(cuerpos: &mut Vec<Cuerpo>, i: usize, j: usize) -> usize {
     let (ia, ib) = if cuerpos[i].masa >= cuerpos[j].masa { (i, j) } else { (j, i) };
     let mayor = cuerpos[ia].clone();
     let menor = cuerpos[ib].clone();
@@ -441,5 +497,38 @@ mod tests {
         assert_eq!(resolver_colisiones(&mut cuerpos), 0);
         assert_eq!(enfriar_y_purgar(&mut cuerpos, -1.0), 0);
         assert_eq!(enfriar_y_purgar(&mut cuerpos, f64::NAN), 0);
+    }
+
+    #[test]
+    fn colision_paralelo_equivale_a_secuencial() {
+        let base = vec![
+            Cuerpo::nuevo(
+                "a",
+                "A",
+                1e22,
+                1e6,
+                Vec3::new(-5e5, 0.0, 0.0),
+                Vec3::new(100.0, 0.0, 0.0),
+            ),
+            Cuerpo::nuevo(
+                "b",
+                "B",
+                1e22,
+                1e6,
+                Vec3::new(5e5, 0.0, 0.0),
+                Vec3::new(-100.0, 0.0, 0.0),
+            ),
+            Cuerpo::nuevo("c", "C", 1e21, 5e5, Vec3::new(5e7, 0.0, 0.0), Vec3::cero()),
+        ];
+        let mut seq = base.clone();
+        let mut par = base;
+        assert_eq!(resolver_colisiones(&mut seq), 1);
+        assert_eq!(resolver_colisiones_paralelo(&mut par), 1);
+        assert_eq!(seq.len(), par.len());
+        for (x, y) in seq.iter().zip(par.iter()) {
+            assert!((x.masa - y.masa).abs() < 1e-6);
+            assert!(x.posicion.distancia(&y.posicion) < 1e-6);
+            assert!(x.velocidad.distancia(&y.velocidad) < 1e-6);
+        }
     }
 }

@@ -43,6 +43,45 @@ pub fn filtrar_visibles(
     conteo
 }
 
+/// Filtra índices visibles evaluando visibilidad en paralelo cuando la feature `paralelo`
+/// está habilitada.
+///
+/// En builds WASM sin threads (`wasm-bindgen-rayon`), la feature `paralelo` queda
+/// desactivada por defecto y delega en [`filtrar_visibles`].
+pub fn filtrar_visibles_paralelo(
+    posiciones: &[f32],
+    radios: &[f32],
+    frustum: &Frustum,
+    salida: &mut [u32],
+) -> usize {
+    #[cfg(feature = "paralelo")]
+    {
+        use rayon::prelude::*;
+        let n = radios.len();
+        assert_eq!(posiciones.len(), n * 3);
+        assert!(salida.len() >= n);
+        let visibles: Vec<bool> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let c = [posiciones[i * 3], posiciones[i * 3 + 1], posiciones[i * 3 + 2]];
+                esfera_visible(c, radios[i], frustum)
+            })
+            .collect();
+        let mut conteo = 0;
+        for (i, visible) in visibles.into_iter().enumerate() {
+            if visible {
+                salida[conteo] = i as u32;
+                conteo += 1;
+            }
+        }
+        conteo
+    }
+    #[cfg(not(feature = "paralelo"))]
+    {
+        filtrar_visibles(posiciones, radios, frustum, salida)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +116,23 @@ mod tests {
         let n = filtrar_visibles(&pos, &radios, &frustum_amplio(), &mut salida);
         assert_eq!(n, 1);
         assert_eq!(salida[0], 0);
+    }
+
+    #[test]
+    fn filtrar_paralelo_equivale_a_secuencial() {
+        let mut pos = Vec::with_capacity(64 * 3);
+        let mut radios = Vec::with_capacity(64);
+        for i in 0..64 {
+            pos.push(if i % 3 == 0 { 50.0 } else { (i as f32) * 0.1 });
+            pos.push(0.0);
+            pos.push(0.0);
+            radios.push(1.0);
+        }
+        let mut sal_seq = vec![0u32; 64];
+        let mut sal_par = vec![0u32; 64];
+        let n_seq = filtrar_visibles(&pos, &radios, &frustum_amplio(), &mut sal_seq);
+        let n_par = filtrar_visibles_paralelo(&pos, &radios, &frustum_amplio(), &mut sal_par);
+        assert_eq!(n_seq, n_par);
+        assert_eq!(&sal_seq[..n_seq], &sal_par[..n_par]);
     }
 }

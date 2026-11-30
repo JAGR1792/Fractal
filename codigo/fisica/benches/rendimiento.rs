@@ -3,7 +3,7 @@
 //! Detectan regresiones automáticamente en CI.
 //! Ejecutar: cargo bench --bench rendimiento
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use fractal_fisica::prelude::*;
 use std::hint::black_box;
 
@@ -64,5 +64,44 @@ fn bench_aceleraciones_n_cuerpos(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_sistema_solar_100_pasos, bench_aceleraciones_n_cuerpos);
+fn generar_cuerpos(n: usize) -> Vec<Cuerpo> {
+    (0..n)
+        .map(|i| {
+            let ang = (i as f64) * 0.13;
+            let r = 1.0e11 * (1.0 + (i % 9) as f64 * 0.4);
+            Cuerpo::nuevo(
+                &format!("c{i}"),
+                &format!("Cuerpo {i}"),
+                1.0e24 * (1.0 + (i % 5) as f64),
+                6.0e6,
+                Vec3::new(r * ang.cos(), r * ang.sin(), ((i % 3) as f64 - 1.0) * 1.0e10),
+                Vec3::new(-2.0e4 * ang.sin(), 2.0e4 * ang.cos(), 0.0),
+            )
+        })
+        .collect()
+}
+
+fn bench_secuencial_vs_paralelo(c: &mut Criterion) {
+    for &n in &[10usize, 100, 1000, 5000] {
+        let mut grupo = c.benchmark_group(format!("aceleraciones_n_{n}"));
+        if n >= 1000 {
+            grupo.sample_size(10);
+        }
+        let cuerpos = generar_cuerpos(n);
+        grupo.bench_with_input(BenchmarkId::new("secuencial", n), &cuerpos, |b, cs| {
+            b.iter(|| black_box(calcular_aceleraciones(black_box(cs))))
+        });
+        grupo.bench_with_input(BenchmarkId::new("paralelo", n), &cuerpos, |b, cs| {
+            b.iter(|| black_box(calcular_aceleraciones_paralelo(black_box(cs))))
+        });
+        grupo.finish();
+    }
+}
+
+criterion_group!(
+    benches,
+    bench_sistema_solar_100_pasos,
+    bench_aceleraciones_n_cuerpos,
+    bench_secuencial_vs_paralelo
+);
 criterion_main!(benches);

@@ -31,7 +31,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Ejecutar clippy
+      - name: Ejecutar clippy (por defecto)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Ejecutar clippy (todas las features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   # Tests unitarios e integración (workspace completo)
@@ -41,7 +43,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Ejecutar tests
+      - name: Ejecutar tests (sin features / compatible WASM)
+        run: cargo test --workspace
+      - name: Ejecutar tests (todas las features / paralelo)
         run: cargo test --workspace --all-features
 
   # Verificar que la documentación compila
