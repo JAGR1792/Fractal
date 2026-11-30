@@ -93,7 +93,25 @@ Orden: primero coordinador (espera nodos), luego workers.
 ## VirtualBox (host)
 
 ```powershell
-& "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" list runningvms
-& "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" startvm "lab-A" --type headless
-& "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" startvm "lab-B" --type headless
+$vb = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+& $vb list runningvms
+& $vb startvm "lab-A" --type headless
+& $vb startvm "lab-B" --type headless
+```
+
+### Snapshot `fractal-cluster-ready`
+
+Ambas VMs tienen un snapshot con Rust + `fractal-cluster` ya compilado:
+
+```powershell
+$vb = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+# Listar
+& $vb snapshot lab-A list
+& $vb snapshot lab-B list
+
+# Restaurar (apagadas o con la VM detenida; cierra la sesión actual)
+& $vb controlvm lab-A poweroff
+& $vb snapshot lab-A restore "fractal-cluster-ready"
+& $vb startvm lab-A --type headless
+# igual para lab-B
 ```
